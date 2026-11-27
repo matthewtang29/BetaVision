@@ -264,7 +264,8 @@ def csv(job_id: str):
 
 
 @app.post("/api/jobs/{job_id}/compare")
-def compare(job_id: str, file: UploadFile = File(...)):
+def compare(job_id: str, file: UploadFile = File(...), fell: Literal["", "a", "b"] = Form("")):
+    """fell: "" when both climbs reached the top, "a" when this climb fell, "b" the uploaded one."""
     job = get_job(job_id)
     suffix = Path(file.filename or "").suffix.lower()
     if suffix not in jobs.VIDEO_TYPES:
@@ -299,7 +300,7 @@ def compare(job_id: str, file: UploadFile = File(...)):
     if not ok:
         dest.unlink(missing_ok=True)
         raise HTTPException(400, "Couldn't read that video. Try exporting it again as .mp4.")
-    jobs.start_compare(job, dest)
+    jobs.start_compare(job, dest, fell or None)
     return job.status()
 
 

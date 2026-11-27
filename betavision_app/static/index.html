@@ -249,6 +249,13 @@
           <div class="section-head"><h2>Compare with another climb</h2><span id="compare-meta" class="mono meta"></span></div>
           <p class="hint small">Another video of the same route: a friend's attempt, or your next one. It can be filmed from somewhere else; BetaVision matches its wall to this one and uses the route you marked here (so the route has to be marked). The two climbs are lined up move by move, so a faster and a slower climber are compared at the same point of the route.</p>
           <div id="compare-pick" class="compare-pick">
+            <label class="compare-fell"><span class="hint small">Did either climb fall?</span>
+              <select id="compare-fell">
+                <option value="">No, both reached the top</option>
+                <option value="b">The second video fell (this one sent)</option>
+                <option value="a">This climb fell (the second video sent)</option>
+              </select>
+            </label>
             <label class="btn outline" for="compare-file">Choose second video</label>
             <input id="compare-file" type="file" accept=".mp4,.mov,.avi,video/*" hidden>
           </div>
@@ -258,6 +265,7 @@
           </div>
           <p id="compare-error" class="error" hidden></p>
           <div id="compare-results" hidden>
+            <div id="compare-key" class="compare-key"></div>
             <div class="player"><video id="compare-player" controls playsinline preload="metadata"></video></div>
             <p class="hint small">Left: this climb (A), with the second climber as a green ghost on this wall. Right: the second video (B). <a id="compare-check" target="_blank" rel="noopener">Check the wall match</a> (the route drawn on the second video) before trusting the rest.</p>
             <div class="stats" id="compare-stats"></div>
@@ -265,7 +273,7 @@
             <ul id="compare-seqs" class="moves compare-list"></ul>
             <div class="section-head"><h2>Where the posture differs most</h2><span class="mono meta">click to jump there</span></div>
             <ul id="compare-posture" class="moves compare-list"></ul>
-            <div class="section-head"><h2>Time per move</h2><span class="mono meta">A's moves, B over the same stretch</span></div>
+            <div class="section-head"><h2>Time per move</h2><span class="mono meta" id="compare-moves-meta">A's moves, B over the same stretch</span></div>
             <table id="compare-moves" class="angles"></table>
           </div>
         </div>

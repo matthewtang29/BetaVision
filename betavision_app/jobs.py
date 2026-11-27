@@ -748,19 +748,20 @@ COMPARE_STAGES = {"camera": "Following the camera", "pose": "Tracking the climbe
                   "draw": "Drawing the side-by-side video"}
 
 
-def start_compare(job, video_b):
+def start_compare(job, video_b, fell=None):
     """Compare the analysed climb (A) with a second video of the same route (B) in a background
-    thread. The route is the one marked for A; B's wall is registered onto A's."""
+    thread. The route is the one marked for A; B's wall is registered onto A's. fell: None,
+    "a" or "b", the climb that fell (see climb_compare.compare)."""
     if job.state != "done":
         raise JobBusy("Analyze this climb first, then compare.")
     if (job.compare or {}).get("state") in COMPARE_BUSY:
         raise JobBusy("A comparison for this climb is already running.")
     job.compare = {"state": "queued", "stage": "", "message": "Waiting for the previous comparison", "progress": 0.0,
                    "results": None}
-    threading.Thread(target=_run_compare, args=(job, Path(video_b)), daemon=True).start()
+    threading.Thread(target=_run_compare, args=(job, Path(video_b), fell), daemon=True).start()
 
 
-def _run_compare(job, video_b):
+def _run_compare(job, video_b, fell=None):
     st = job.compare
     try:
         with COMPARE_LOCK:
@@ -783,7 +784,7 @@ def _run_compare(job, video_b):
                 else:
                     cam = [np.eye(3)] * len(px)
             s = ccmp.compare(job.input, video_b, route, out, job.model, data_a=data, cam_a=cam,
-                             log=lambda m: print(f"[{job.id} compare] {m}"), progress=progress)
+                             log=lambda m: print(f"[{job.id} compare] {m}"), progress=progress, fell=fell)
             st["stage"], st["message"], st["progress"] = "encode", "Encoding the video for your browser", 1.0
             video = out / f"{job.name}_vs_{video_b.stem}_compare_h264.mp4"
             to_h264(s["outputs"]["video"], video)
@@ -807,7 +808,9 @@ def summarize_compare(job, s):
     """climb_compare's summary -> what the comparison panel shows."""
     seqs = [{"limb": LIMB_NAMES[q["limb"]], "same": q["same"], "a": [str(h) for h in q["a"]],
              "b": [str(h) for h in q["b"]], "differences": q["differences"]} for q in s["hold_sequences"]]
-    moves = [dict(m, slow=bool(abs(m["diff_s"]) >= max(0.5, 0.4 * m["a_s"]))) for m in s["moves"]]
+    moves = [dict(m, slow=bool(m["diff_s"] is not None and not m.get("fall")
+                               and abs(m["diff_s"]) >= max(0.5, 0.4 * m["a_s"])))
+             for m in s["moves"]]
     # the comparison video plays one alignment step per frame: where A's time t shows up in it
     fps_a = s["a"]["fps"]
     steps_a = [i for i, _ in s["path"]]
@@ -816,7 +819,13 @@ def summarize_compare(job, s):
         k = next((k for k, i in enumerate(steps_a) if i >= t * fps_a), len(steps_a) - 1)
         return round(k / fps_a, 2)
     posture = [dict(p, video_t=video_t(p["a_from"])) for p in s["posture_sections"]]
-    return {"a": s["a"], "b": s["b"], "registration": {k: v for k, v in s["registration"].items() if k != "b_to_a"},
+    key_move = dict(s["key_move"], video_t=video_t(s["key_move"]["a_t"])) if s.get("key_move") else None
+    fall = s.get("fall_point")
+    if fall:
+        fall = dict(fall, video_t=video_t(fall["lead_in_from_a_t"]))
+    return {"a": s["a"], "b": s["b"], "fell": s.get("fell"), "names": s.get("names"),
+            "key_move": key_move, "fall_point": fall,
+            "registration": {k: v for k, v in s["registration"].items() if k != "b_to_a"},
             "sequences": seqs, "moves": moves, "posture": posture,
             "video_url": f"/api/jobs/{job.id}/compare/video", "check_url": f"/api/jobs/{job.id}/compare/check"}
 

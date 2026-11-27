@@ -18,13 +18,17 @@ pan) and the route marked once, on the first video (its *_holds.json from climb_
      elbow/knee/hip angles (measured in wall coordinates, so the camera angle doesn't change
      them), and which hold each limb is on.
   4. Dynamic time warping (numpy, below) aligns the two climbs, so a slow and a fast climber
-     are compared at the same point of the route.
+     are compared at the same point of the route. With --fell the alignment is open-ended:
+     the climb that fell only has to match the other one as far as it got.
+  4b. Each move is scored (different hold, posture, hips, time) and the highest is reported as
+     the most different move, with its reasons; with --fell, also where that climb came off.
   5. Outputs, next to video A (or --out):
        <A>_vs_<B>_compare.mp4    side by side, synced by the alignment. A on the left with
                                  B's skeleton as a green ghost on A's wall; B on the right.
                                  Both show the route holds (B's through the registration).
-       <A>_vs_<B>_compare.json   summary: per-limb hold sequences and where they differ,
-                                 time per move, sections where posture differs most, the
+       <A>_vs_<B>_compare.json   summary: the most different move, where a fall attempt came
+                                 off, per-limb hold sequences and where they differ, time and
+                                 score per move, sections where posture differs most, the
                                  registration's quality, the alignment path.
        <A>_vs_<B>_registration.jpg   the route drawn on video B: check this first.
      and the summary is printed.
@@ -33,6 +37,7 @@ Usage:
     python climb_compare.py A.mov B.mov --holds A_holds.json
     python climb_compare.py A.mov B.mov --holds A_holds.json --data-a A_analysis.csv   # reuse A's pose
     python climb_compare.py A.mov B.mov --holds A_holds.json --model heavy --out results/
+    python climb_compare.py A.mov B.mov --holds A_holds.json --fell b   # A sent, B fell
 
 Pose tracking and camera tracking of each video are cached in the output folder
 (<name>_track_<model>.npz, <name>_cam_<base>.npy) so a second comparison is fast.
@@ -43,6 +48,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 import difflib
+from collections import Counter
 import json
 import math
 from pathlib import Path
@@ -86,10 +92,17 @@ def cost_matrix(X, Y):
     return np.sqrt(np.clip(d2, 0, None))
 
 
-def dtw(C):
+def dtw(C, open_end=None):
     """Dynamic time warping on a cost matrix C (n, m): steps (1,1), (1,0), (0,1), each cell's
     cost counted once. Returns (path, total) with path a list of (i, j) from (0, 0) to
     (n-1, m-1), both indices never decreasing.
+
+    open_end lets one sequence stop part way through the other (a climber who fell):
+      "second"  the second sequence ends early: the path ends at (i, m-1) for the best i
+      "first"   the first sequence ends early: the path ends at (n-1, j) for the best j
+    "Best" is the lowest total per step, approximated by D / (i + j + 2) (the most steps a
+    path to that cell can take is i + j + 1, the fewest max(i, j) + 1), so a short ending
+    isn't preferred just because it has fewer cells to pay for.
 
     Each row is filled with numpy instead of a Python loop over cells: with P the row's
     running sum, D[i, j] = P[j] + min over k <= j of (min(D[i-1, k-1], D[i-1, k]) - P[k-1]),
@@ -109,7 +122,15 @@ def dtw(C):
         P = np.cumsum(C[i])
         P_before = np.concatenate(([0.0], P[:-1]))
         D[i] = P + np.minimum.accumulate(a - P_before)
-    i, j = n - 1, m - 1
+    if open_end is None:
+        i, j = n - 1, m - 1
+    elif open_end == "second":
+        i, j = int(np.argmin(D[:, m - 1] / (np.arange(n) + m + 1))), m - 1
+    elif open_end == "first":
+        i, j = n - 1, int(np.argmin(D[n - 1] / (np.arange(m) + n + 1)))
+    else:
+        raise ValueError(f"open_end must be None, 'first' or 'second', not {open_end!r}")
+    total = float(D[i, j])
     path = [(i, j)]
     while i > 0 or j > 0:
         if i == 0:
@@ -125,15 +146,16 @@ def dtw(C):
             else:
                 j -= 1
         path.append((i, j))
-    return path[::-1], float(D[-1, -1])
+    return path[::-1], total
 
 
 def path_map(path, n):
-    """For each index i of the first sequence (0..n-1), the median matched index of the second."""
+    """For each index i of the first sequence (0..n-1), the median matched index of the second.
+    NaN for indices the path never reaches (an open-ended path that stopped before n-1)."""
     js = [[] for _ in range(n)]
     for i, j in path:
         js[i].append(j)
-    return np.array([float(np.median(v)) for v in js])
+    return np.array([float(np.median(v)) if v else np.nan for v in js])
 
 
 # ====================================================================== features
@@ -284,17 +306,20 @@ def runs(limb_holds, limb, min_run):
     return out
 
 
-def climb_window(limb_holds, detected, fps):
+def climb_window(limb_holds, detected, fps, fell=False):
     """(start, end) frames of the climb itself: from a little before a hand first reaches a
     route hold or volume to a little after one last leaves one. Without that, the frames the
     climber was tracked. Walking up to the wall and stepping away are left out, so the
-    alignment starts and ends at the same moments of the route."""
+    alignment starts and ends at the same moments of the route.
+    fell: the climb ends when the last hand leaves a hold, with no time after: for a fall
+    attempt that time is the fall, which looks like no part of the other climb and would pull
+    the alignment past where the climber came off."""
     pad = int(round(0.3 * fps))
     n = len(detected)
     min_run = max(3, int(round(0.2 * fps)))
     on = [i for limb in ("l_hand", "r_hand") for _, s, e in runs(limb_holds, limb, min_run) for i in (s, e - 1)]
     if on:
-        return max(0, min(on) - pad), min(n, max(on) + 1 + pad)
+        return max(0, min(on) - pad), min(n, max(on) + 1 + (0 if fell else pad))
     det = np.flatnonzero(np.asarray(detected, bool))
     if len(det) == 0:
         return 0, n
@@ -509,19 +534,20 @@ def hold_label(h):
     return f"volume {h}" if isinstance(h, str) else f"hold {h}"
 
 
-def sequence_diffs(seq_a, seq_b):
+def sequence_diffs(seq_a, seq_b, names=("A", "B")):
     """Plain-language differences between two hold sequences of one limb."""
+    na, nb = names
     out = []
     sm = difflib.SequenceMatcher(a=seq_a, b=seq_b, autojunk=False)
     for op, a0, a1, b0, b1 in sm.get_opcodes():
         A = ", ".join(hold_label(h) for h in seq_a[a0:a1])
         B = ", ".join(hold_label(h) for h in seq_b[b0:b1])
         if op == "replace":
-            out.append(f"A used {A} where B used {B}")
+            out.append(f"{na} used {A} where {nb} used {B}")
         elif op == "delete":
-            out.append(f"only A used {A}")
+            out.append(f"only {na} used {A}")
         elif op == "insert":
-            out.append(f"only B used {B}")
+            out.append(f"only {nb} used {B}")
     return out
 
 
@@ -570,20 +596,131 @@ def posture_sections(ang_diff, fps, n_max=3, min_deg=POSTURE_MIN_DEG, edge_s=0.5
     return sorted(out)
 
 
-def describe_posture(d_ang, d_hip):
-    """d_ang (6,) mean signed angle difference B - A, d_hip (2,) mean B - A hip offset (torso
-    lengths, wall x right / y down)."""
+SMALL_POSTURE = "small differences spread over several joints"
+
+
+def describe_posture(d_ang, d_hip, who="B"):
+    """d_ang (6,) mean signed angle difference who - other, d_hip (2,) mean who - other hip
+    offset (torso lengths, wall x right / y down). E.g. "B's left knee 30° more bent and hips
+    0.4 torso lengths lower"."""
     parts = []
     for k in np.argsort(-np.abs(d_ang))[:2]:
         if abs(d_ang[k]) >= 10:
-            parts.append(f"B's {ANGLE_LABELS[ANGLE_NAMES[k]]} {abs(d_ang[k]):.0f}° "
+            parts.append(f"{ANGLE_LABELS[ANGLE_NAMES[k]]} {abs(d_ang[k]):.0f}° "
                          f"{'straighter' if d_ang[k] > 0 else 'more bent'}")
     dx, dy = d_hip
     if abs(dy) >= 0.25:
-        parts.append(f"B's hips {abs(dy):.1f} torso lengths {'lower' if dy > 0 else 'higher'}")
+        parts.append(f"hips {abs(dy):.1f} torso lengths {'lower' if dy > 0 else 'higher'}")
     if abs(dx) >= 0.25:
-        parts.append(f"B's hips {abs(dx):.1f} torso lengths further {'right' if dx > 0 else 'left'}")
-    return "; ".join(parts) or "small differences spread over several joints"
+        parts.append(f"hips {abs(dx):.1f} torso lengths further {'right' if dx > 0 else 'left'}")
+    if not parts:
+        return SMALL_POSTURE
+    return f"{who}'s " + (parts[0] if len(parts) == 1 else ", ".join(parts[:-1]) + " and " + parts[-1])
+
+
+# ====================================================================== which move differs most
+def climb_names(fell):
+    """What the two climbs are called in the summary."""
+    if fell == "b":
+        return {"a": "the send", "b": "the fall attempt"}
+    if fell == "a":
+        return {"a": "the fall attempt", "b": "the send"}
+    return {"a": "A", "b": "B"}
+
+
+# Each move gets a score from what differs in it. The weights are a judgement call, not fitted
+# to data: a different hold counts most (it is a different beta), then the posture beyond the
+# ~10° that pose noise gives on average (25° over it = 1), the hips' position, then the time.
+W_KEY_HOLD, W_KEY_TIME = 1.5, 0.75
+KEY_MIN_SCORE = 0.5        # below this no move stands out
+
+
+def score_move(ta, tb, limb, hold, lh_b, bs, be, fb, d_ang, d_hip, names, fell, time_counts=True, prev=""):
+    """How different one of A's moves is in B, and why.
+
+    ta, tb        seconds the move took in A and over the matched stretch of B
+    limb, hold    the move: that limb arriving on that hold (None for the start)
+    lh_b          B's per-frame limb holds over B's climb window; bs, be the matched B frames
+    prev          the hold that limb was on in A before the move ("" for none)
+    d_ang, d_hip  per-A-frame B - A posture differences over the move (see compare)
+    time_counts   False for the move a fall attempt came off on (it never finished it)
+    Returns (score, reasons): reasons [{"kind", "weight", "text"}], biggest first, posture
+    worded from the fall attempt's side when there is one."""
+    na, nb = names["a"], names["b"]
+    parts = []
+    score = 0.0
+    if limb is not None:
+        pad = int(round(0.5 * fb))
+        min_run = max(3, int(round(0.2 * fb)))
+        got = [lh.get(limb, "") for lh in lh_b[max(0, bs - pad):min(len(lh_b), be + pad)]]
+        if sum(h == hold for h in got) < min_run:
+            # what B's limb went to instead: the hold it was leaving doesn't count
+            seen = Counter(h for h in got if h != "")
+            went = [h for h, c in seen.most_common() if h != prev and c >= min_run]
+            limb_name = LIMB_NAMES[limb]
+            if went:
+                text = f"{nb} used {hold_label(went[0])} for the {limb_name} where {na} used {hold_label(hold)}"
+            elif prev != "" and prev in seen:
+                text = f"{nb}'s {limb_name} stayed on {hold_label(prev)} instead of moving to {hold_label(hold)}"
+            else:
+                text = f"{nb}'s {limb_name} never got onto {hold_label(hold)}"
+            parts.append({"kind": "holds", "weight": W_KEY_HOLD, "text": text})
+            score += W_KEY_HOLD
+    if time_counts:
+        r = abs(math.log2(max(tb, 0.2) / max(ta, 0.2)))          # 1 = twice as long
+        w = W_KEY_TIME * min(r, 2.0)
+        score += w
+        if abs(tb - ta) >= 0.5 and r >= 0.5:
+            slow, fast = (nb, na) if tb > ta else (na, nb)
+            parts.append({"kind": "time", "weight": w,
+                          "text": f"{slow} took {max(ta, tb):.1f} s over it, {fast} {min(ta, tb):.1f} s"})
+    if len(d_ang):
+        da, dh, who = d_ang.mean(0), d_hip.mean(0), nb
+        if fell == "a":                                          # describe the fall attempt
+            da, dh, who = -da, -dh, na
+        w = max(0.0, float(np.abs(d_ang).mean()) - 10.0) / 15.0
+        w += max(0.0, float(np.hypot(*dh)) - 0.15) / 0.35
+        score += w
+        text = describe_posture(da, dh, who)
+        if w >= 0.3 and text != SMALL_POSTURE:
+            parts.append({"kind": "posture", "weight": w, "text": text})
+    parts.sort(key=lambda p: -p["weight"])
+    for p in parts:
+        p["weight"] = round(float(p["weight"]), 2)
+    return float(score), parts
+
+
+def pick_key_move(moves):
+    """The move that differs most between the two climbs, or None when none stands out.
+    Getting onto the start holds, what comes after the last hold, and moves under 0.2 s are
+    left out: too little to go on."""
+    cand = [m for m in moves if m["reached"] and m.get("kind", "move") == "move" and m["a_s"] >= 0.2]
+    if not cand:
+        return None
+    best = max(cand, key=lambda m: m["score"])
+    if best["score"] < KEY_MIN_SCORE:
+        return None
+    texts = [r["text"] for r in best["reasons"]]
+    return {"move": best["move"], "a_t": best["a_t"], "b_t": best["b_t"], "score": best["score"],
+            "reasons": texts, "summary": "; ".join(texts) or "a little of everything, nothing big on its own",
+            "fall": best["fall"]}
+
+
+def fall_point(moves, fell, names, d_ang, d_hip, i_end, fa, a0, b_stop, fb, lead_s=1.5):
+    """Where the fall attempt stopped, the move it was on, and how its posture differed over
+    the lead_s seconds before it came off (its climb window ends as its hands leave the holds,
+    so the fall itself isn't in it)."""
+    fm = next((m for m in moves if m["fall"]), None)
+    hi = i_end + 1
+    lo = max(0, hi - int(round(lead_s * fa)))
+    da, dh, who = d_ang[lo:hi].mean(0), d_hip[lo:hi].mean(0), names["b"]
+    if fell == "a":
+        da, dh, who = -da, -dh, names["a"]
+    return {"move": fm["move"] if fm else None, "a_t": round((a0 + i_end) / fa, 2), "b_t": round(b_stop / fb, 2),
+            "lead_in_from_a_t": round((a0 + lo) / fa, 2),
+            "lead_in_mean_deg": round(float(np.abs(d_ang[lo:hi]).mean()), 1),
+            "lead_in": describe_posture(da, dh, who),
+            "reasons": [r["text"] for r in fm["reasons"]] if fm else []}
 
 
 # ====================================================================== drawing
@@ -730,10 +867,15 @@ def prepare(video, model, out_dir, base=None, data=None, cam=None, log=print, pr
 
 
 def compare(video_a, video_b, route, out_dir=None, model="full", data_a=None, render_video=True,
-            log=print, progress=None, cam_a=None):
+            log=print, progress=None, cam_a=None, fell=None):
     """Compare two climbs of the route in `route` (a *_holds.json dict of video A).
+    fell: None when both climbs reached the top, "a" or "b" for the one that fell (it then
+    only has to match the other climb up to where it stopped, and the summary says where
+    that was and what was different going into it).
     Writes the outputs (see the module docstring) and returns the summary dict.
     Raises RegistrationError when video B's wall can't be placed on A's."""
+    if fell not in (None, "a", "b"):
+        raise ValueError(f"fell must be None, 'a' or 'b', not {fell!r}")
     video_a, video_b = Path(video_a), Path(video_b)
     out_dir = Path(out_dir) if out_dir else video_a.parent
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -744,14 +886,14 @@ def compare(video_a, video_b, route, out_dir=None, model="full", data_a=None, re
     log("Matching B's wall to A's ...")
     reach = 0.02 * min(A["size"])
     lh_a = limb_holds(A["wall"], A["vis"], holds, vols, reach)
-    win_a = climb_window(lh_a, A["vis"].max(1) > 0, A["fps"])
+    win_a = climb_window(lh_a, A["vis"].max(1) > 0, A["fps"], fell=fell == "a")
     R, reg = register_samples(sample_frames(A["video"], A["cam"], A["px"], window=win_a),
                               sample_frames(B["video"], B["cam"], B["px"]), frame_w=A["size"][0])
     log(f"  registered: {reg['inliers']} wall features in {reg['frame_pairs_agreeing']} frame pairs, "
         f"median error {reg['median_error_px']} px")
     B["wall_a"] = warp_pts(B["wall"], R)
     lh_b = limb_holds(B["wall_a"], B["vis"], holds, vols, reach)
-    win_b = climb_window(lh_b, B["vis"].max(1) > 0, B["fps"])
+    win_b = climb_window(lh_b, B["vis"].max(1) > 0, B["fps"], fell=fell == "b")
 
     # ---- features + alignment over the climbs themselves
     (a0, a1), (b0, b1) = win_a, win_b
@@ -764,58 +906,95 @@ def compare(video_a, video_b, route, out_dir=None, model="full", data_a=None, re
     C = alignment_cost(feature_matrix(na), feature_matrix(nb),
                        hold_codes(lh_a[a0:a1], ids), hold_codes(lh_b[b0:b1], ids))
     log("Aligning the two climbs ...")
-    path, total = dtw(C)
+    # a climb that fell stops part way up the other one: let the alignment end there instead
+    # of stretching the fall attempt over the whole route
+    path, total = dtw(C, open_end={"b": "second", "a": "first"}.get(fell))
+    i_end, j_end = path[-1]                              # window frames where the alignment stops
+    names = climb_names(fell)
 
     # ---- summary
     fa, fb = A["fps"], B["fps"]
     min_run_a, min_run_b = max(3, int(round(0.2 * fa))), max(3, int(round(0.2 * fb)))
+    a_hi, b_hi = a0 + i_end + 1, b0 + j_end + 1          # the stretch both climbs cover
     seqs = []
     for limb in LIMBS:
-        sa = [h for h, _, _ in runs(lh_a[a0:a1], limb, min_run_a)]
-        sb = [h for h, _, _ in runs(lh_b[b0:b1], limb, min_run_b)]
+        sa = [h for h, _, _ in runs(lh_a[a0:a_hi], limb, min_run_a)]
+        sb = [h for h, _, _ in runs(lh_b[b0:b_hi], limb, min_run_b)]
         sa = [h for k, h in enumerate(sa) if k == 0 or h != sa[k - 1]]
         sb = [h for k, h in enumerate(sb) if k == 0 or h != sb[k - 1]]
-        seqs.append({"limb": limb, "a": sa, "b": sb, "same": sa == sb, "differences": sequence_diffs(sa, sb)})
-
-    jmap = path_map(path, a1 - a0)                       # A frame (window) -> B frame (window)
-    moves = []
-    ev = moves_of(lh_a, fa, a0, a1)
-    bounds = [a0] + [e[0] for e in ev] + [a1]
-    labels = ["start"] + [f"{LIMB_NAMES[l]} to {hold_label(h)}" for _, l, h in ev]
-    for k in range(len(bounds) - 1):
-        s, e = bounds[k], bounds[k + 1]
-        if e - s < 1:
-            continue
-        bs, be = jmap[s - a0], jmap[e - 1 - a0] + 1
-        ta, tb = (e - s) / fa, (be - bs) / fb
-        moves.append({"move": labels[k], "a_t": round(s / fa, 2), "a_s": round(ta, 2),
-                      "b_t": round((b0 + bs) / fb, 2), "b_s": round(tb, 2), "diff_s": round(tb - ta, 2)})
+        seqs.append({"limb": limb, "a": sa, "b": sb, "same": sa == sb,
+                     "differences": sequence_diffs(sa, sb, (names["a"], names["b"]))})
 
     # posture per A frame against the B frames matched to it
+    n_a = a1 - a0
     ia = np.array([i for i, _ in path])
     jb = np.array([j for _, j in path])
-    d_ang = np.zeros((a1 - a0, len(ANGLE_NAMES)))
-    d_hip = np.zeros((a1 - a0, 2))
+    d_ang = np.zeros((n_a, len(ANGLE_NAMES)))
+    d_hip = np.zeros((n_a, 2))
     torso = na["torso"]
-    for i in range(a1 - a0):
+    for i in range(i_end + 1):
         js = jb[ia == i]
         d_ang[i] = (nb["angles"][js] - na["angles"][i]).mean(0)
         d_hip[i] = (nb["hip"][js] - na["hip"][i]).mean(0) * box[2] / torso
     # A frames that only match B's first or last frame: one video started late or ended early,
-    # so there is nothing in B to compare them with
-    stuck = np.zeros(a1 - a0, bool)
-    for i in range(a1 - a0):
+    # so there is nothing in B to compare them with. (When B fell, B's last frame is where the
+    # alignment is meant to stop, so that end isn't checked.)
+    stuck = np.zeros(n_a, bool)
+    for i in range(i_end + 1):
         js = jb[ia == i]
-        stuck[i] = (js.max() == 0 and i > 0) or (js.min() == b1 - b0 - 1 and i < a1 - a0 - 1)
+        stuck[i] = (js.max() == 0 and i > 0) or (fell != "b" and js.min() == b1 - b0 - 1 and i < n_a - 1)
     d_ang[stuck] = 0
+    d_hip[stuck] = 0
+    posture_hi = i_end + 1                               # window frames [0, posture_hi) count
+
+    jmap = path_map(path, n_a)                           # A frame (window) -> B frame (window), NaN past i_end
+    moves = []
+    # A move is the stretch from one arrival on a hold to the next, named after the arrival
+    # that ends it (the limb that was moving). The first one is getting onto the start holds,
+    # the last one ("after ...") what came after the last new hold: topping out, or the fall.
+    ev = moves_of(lh_a, fa, a0, a1)
+    bounds = [a0] + [e[0] for e in ev] + [a1]
+    labels = [f"{LIMB_NAMES[l]} to {hold_label(h)}" for _, l, h in ev]
+    labels.append(f"after {labels[-1]}" if labels else "the climb")
+    on_wall = set()                                      # limbs that have been on a hold
+    for k in range(len(bounds) - 1):
+        s, e = bounds[k], bounds[k + 1]
+        kind = "last" if k == len(ev) else "first" if ev[k][1] not in on_wall else "move"
+        if k < len(ev):
+            on_wall.add(ev[k][1])
+        if e - s < 1:
+            continue
+        ta = (e - s) / fa
+        m = {"move": labels[k], "kind": kind, "a_t": round(s / fa, 2), "a_s": round(ta, 2),
+             "reached": bool(s - a0 <= i_end),
+             "b_t": None, "b_s": None, "diff_s": None, "fall": False, "score": 0.0, "reasons": []}
+        if m["reached"]:
+            e_cov = min(e, a_hi)
+            bs, be = jmap[s - a0], jmap[e_cov - 1 - a0] + 1
+            tb = (be - bs) / fb
+            m.update(b_t=round((b0 + bs) / fb, 2), b_s=round(tb, 2), diff_s=round(tb - ta, 2))
+            m["fall"] = bool((fell == "b" and e > a_hi - 1) or (fell == "a" and e == a1))
+            limb, hold = (ev[k][1], ev[k][2]) if kind == "move" else (None, None)
+            prev = next((lh_a[f][limb] for f in range(e - 1, a0 - 1, -1)
+                         if lh_a[f][limb] not in ("", hold)), "") if limb else ""
+            score, reasons = score_move(
+                ta, tb, limb, hold,
+                lh_b[b0:b1], int(bs), int(np.ceil(be)), fb,
+                d_ang[s - a0:min(e_cov - a0, posture_hi)], d_hip[s - a0:min(e_cov - a0, posture_hi)],
+                names, fell, time_counts=not (fell == "b" and m["fall"]), prev=prev)
+            m.update(score=round(score, 2), reasons=reasons)
+        moves.append(m)
+    key_move = pick_key_move(moves)
+    fall = fall_point(moves, fell, names, d_ang, d_hip, i_end, fa, a0, b0 + j_end, fb) if fell else None
+
     sections = []
-    for s, e, peak in posture_sections(d_ang, fa):
+    for s, e, peak in posture_sections(d_ang[:posture_hi], fa):
         bs, be = jmap[s], jmap[e - 1] + 1
         sections.append({"a_from": round((a0 + s) / fa, 2), "a_to": round((a0 + e) / fa, 2),
                          "b_from": round((b0 + bs) / fb, 2), "b_to": round((b0 + be) / fb, 2),
                          "mean_angle_diff_deg": round(peak, 1),
                          "angle_diff_deg": {ANGLE_NAMES[k]: round(float(v), 1) for k, v in enumerate(d_ang[s:e].mean(0))},
-                         "summary": describe_posture(d_ang[s:e].mean(0), d_hip[s:e].mean(0))})
+                         "summary": describe_posture(d_ang[s:e].mean(0), d_hip[s:e].mean(0), names["b"])})
 
     stem = f"{A['name']}_vs_{B['name']}"
     summary = {
@@ -825,6 +1004,7 @@ def compare(video_a, video_b, route, out_dir=None, model="full", data_a=None, re
               "climb_s": round((b1 - b0) / fb, 2), "fps": round(fb, 3), "base_frame": B["base"]},
         "registration": {**reg, "b_to_a": np.round(R / R[2, 2], 6).tolist()},
         "alignment": {"mean_cost": round(total / len(path), 3), "steps": len(path)},
+        "fell": fell, "names": names, "key_move": key_move, "fall_point": fall,
         "hold_sequences": seqs, "moves": moves, "posture_sections": sections,
         "path": [[a0 + i, b0 + j] for i, j in path],
         "outputs": {"json": str(out_dir / f"{stem}_compare.json"),
@@ -862,12 +1042,29 @@ def plain(o):
 def report(s):
     """The summary as text lines."""
     a, b = s["a"], s["b"]
-    out = [f"A {a['video']}: climb {a['climb_from_s']}-{a['climb_to_s']} s ({a['climb_s']} s)",
-           f"B {b['video']}: climb {b['climb_from_s']}-{b['climb_to_s']} s ({b['climb_s']} s)",
+    names = s.get("names") or climb_names(None)
+    tag = {k: names[k].removeprefix("the ") for k in "ab"}        # "send" / "fall attempt" / "A" / "B"
+    out = [f"A {a['video']} ({tag['a']}): climb {a['climb_from_s']}-{a['climb_to_s']} s ({a['climb_s']} s)",
+           f"B {b['video']} ({tag['b']}): climb {b['climb_from_s']}-{b['climb_to_s']} s ({b['climb_s']} s)",
            f"Registration: {s['registration']['inliers']} wall features agree over "
            f"{s['registration']['frame_pairs_agreeing']} frame pairs (median error "
-           f"{s['registration']['median_error_px']} px). Check the registration image.", "",
-           "Hold sequences:"]
+           f"{s['registration']['median_error_px']} px). Check the registration image.", ""]
+    km, fp = s.get("key_move"), s.get("fall_point")
+    out.append("Most different move:")
+    if km:
+        out.append(f"  {km['move']} (A {km['a_t']} s / B {km['b_t']} s): {km['summary']}")
+    else:
+        out.append("  none stands out: the two climbs are close all the way")
+    if fp:
+        out += ["", f"Where {names[s['fell']]} came off:",
+                f"  on {fp['move'] or 'the start'} (A {fp['a_t']} s / B {fp['b_t']} s)"]
+        if fp["reasons"]:
+            out.append("  on that move: " + "; ".join(fp["reasons"]))
+        out.append(f"  the {round(fp['a_t'] - fp['lead_in_from_a_t'], 1)} s before: {fp['lead_in']} "
+                   f"({fp['lead_in_mean_deg']}° apart on average)")
+    out += ["", "These are differences, not causes: the climb that fell may have come off for a reason "
+                "the video can't show (pump, a slip, a hold that moved)." if s.get("fell") else
+            "These are differences, not causes.", "", "Hold sequences:"]
     for q in s["hold_sequences"]:
         name = LIMB_NAMES[q["limb"]]
         if q["same"]:
@@ -876,9 +1073,14 @@ def report(s):
             out.append(f"  {name}: " + "; ".join(q["differences"]))
     out += ["", "Time per move (A's moves; B over the same stretch):"]
     for m in s["moves"]:
+        if not m.get("reached", True):
+            out.append(f"  {m['a_t']:6.1f}s  {m['move']:<28} A {m['a_s']:5.1f}s  B  not reached")
+            continue
         flag = "  <-" if abs(m["diff_s"]) >= max(0.5, 0.4 * m["a_s"]) else ""
+        if m.get("fall"):
+            flag = "  (came off here)"
         out.append(f"  {m['a_t']:6.1f}s  {m['move']:<28} A {m['a_s']:5.1f}s  B {m['b_s']:5.1f}s"
-                   f"  ({m['diff_s']:+.1f}s){flag}")
+                   f"  ({m['diff_s']:+.1f}s)  score {m.get('score', 0):.1f}{flag}")
     out += ["", "Where the posture differs most:"]
     for p in s["posture_sections"] or []:
         out.append(f"  A {p['a_from']}-{p['a_to']} s / B {p['b_from']}-{p['b_to']} s "
@@ -898,6 +1100,8 @@ def main():
     ap.add_argument("--model", choices=cp.MODEL_URLS, default="full", help="lite / full / heavy")
     ap.add_argument("--out", default=None, help="output folder (default: next to video A)")
     ap.add_argument("--no-video", action="store_true", help="skip the side-by-side video")
+    ap.add_argument("--fell", choices=("a", "b"), default=None,
+                    help="which climb fell (the other one sent). Leave out when both reached the top")
     args = ap.parse_args()
     for v in (args.video_a, args.video_b, args.holds):
         if not Path(v).exists():
@@ -914,7 +1118,8 @@ def main():
                      "Leave out --data-a and the pose is tracked again.")
         data_a = (px, vis, wall)
     try:
-        s = compare(args.video_a, args.video_b, route, args.out, args.model, data_a, not args.no_video)
+        s = compare(args.video_a, args.video_b, route, args.out, args.model, data_a, not args.no_video,
+                    fell=args.fell)
     except RegistrationError as e:
         sys.exit(f"\nCan't compare: video B's wall couldn't be matched to video A's.\n  {e}\n"
                  "Nothing was written.")

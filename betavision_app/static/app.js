@@ -827,6 +827,7 @@ $("compare-file").addEventListener("change", () => {
   $("compare-pick").hidden = true;
   const fd = new FormData();
   fd.append("file", f);
+  fd.append("fell", $("compare-fell").value);
   const xhr = new XMLHttpRequest();
   xhr.open("POST", `/api/jobs/${jobId}/compare`);
   xhr.upload.onprogress = (e) => { if (e.lengthComputable) compareProgress("Uploading…", e.loaded / e.total); };
@@ -862,27 +863,53 @@ function pollCompare() {
   }, 1000);
 }
 
+function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
+
 function showCompare(r) {
   const player = $("compare-player");
   player.src = r.video_url;
   $("compare-check").href = r.check_url;
   $("compare-meta").textContent = `${r.a.video} vs ${r.b.video}`;
+  const N = r.names || { a: "A", b: "B" };
+  const tag = (k) => cap(N[k].replace(/^the /, ""));            // "Send" / "Fall attempt" / "A"
+  const km = r.key_move, fp = r.fall_point;
+  let key = km
+    ? `<div class="key-item" data-t="${km.video_t}"><div class="k">Most different move</div>` +
+      `<div class="v">${esc(cap(km.move))}</div><ul>${km.reasons.map((t) => `<li>${esc(cap(t))}</li>`).join("")}</ul>` +
+      `<span class="t">A ${fmt(km.a_t)} · B ${fmt(km.b_t)} · click to watch it</span></div>`
+    : `<div class="key-item"><div class="k">Most different move</div><p>None stands out: the two climbs are close all the way.</p></div>`;
+  if (fp) {
+    key += `<div class="key-item" data-t="${fp.video_t}"><div class="k">Where ${esc(N[r.fell])} came off</div>` +
+      `<div class="v">${esc(cap(fp.move || "the start"))}</div><ul>` +
+      fp.reasons.map((t) => `<li>${esc(cap(t))}</li>`).join("") +
+      `<li>The ${fmt(fp.a_t - fp.lead_in_from_a_t)} before: ${esc(fp.lead_in)}</li></ul>` +
+      `<span class="t">A ${fmt(fp.a_t)} · B ${fmt(fp.b_t)} · click to watch the lead-in</span></div>`;
+  }
+  key += `<p class="hint small">These are differences, not causes${r.fell ? ": a fall can come from things the video can't show (pump, a slip, a spinning hold)" : ""}. Check them against the video.</p>`;
+  $("compare-key").innerHTML = key;
+  $("compare-key").querySelectorAll(".key-item[data-t]").forEach((el) =>
+    el.addEventListener("click", () => { player.currentTime = +el.dataset.t; player.play(); }));
+  $("compare-moves-meta").textContent = `${tag("a")}'s moves, ${N.b} over the same stretch`;
   $("compare-stats").innerHTML =
-    stat(fmt(r.a.climb_s), `A on the route (${esc(r.a.video)})`) +
-    stat(fmt(r.b.climb_s), `B on the route (${esc(r.b.video)})`) +
+    stat(fmt(r.a.climb_s), `${tag("a")} on the route (${esc(r.a.video)})`) +
+    stat(fmt(r.b.climb_s), `${tag("b")} on the route (${esc(r.b.video)})`) +
     stat(`${r.registration.inliers}`, `Wall features matched over ${r.registration.frame_pairs_agreeing} frame pairs`);
   $("compare-seqs").innerHTML = r.sequences.map((q) => q.same
     ? `<li class="same"><span>${esc(q.limb)}: same holds (${q.a.length})</span></li>`
     : `<li><span><b>${esc(q.limb)}</b>: ${q.differences.map(esc).join("; ")}</span></li>`).join("");
   $("compare-posture").innerHTML = r.posture.length ? r.posture.map((p, i) =>
-    `<li data-t="${p.video_t}"><span class="what"><span>${esc(p.summary)}</span>` +
+    `<li data-t="${p.video_t}"><span class="what"><span>${esc(cap(p.summary))}</span>` +
     `<span class="t">A ${fmt(p.a_from)}–${fmt(p.a_to)} · B ${fmt(p.b_from)}–${fmt(p.b_to)} · ${p.mean_angle_diff_deg}° apart on average</span></span></li>`).join("")
     : `<li class="empty">Nowhere more than 25° apart on average.</li>`;
   $("compare-posture").querySelectorAll("li[data-t]").forEach((li) =>
     li.addEventListener("click", () => { player.currentTime = +li.dataset.t; player.play(); }));
-  $("compare-moves").innerHTML = "<tr><th>Move</th><th>A</th><th>B</th><th>B − A</th></tr>" +
-    r.moves.map((m) => `<tr><td>${esc(m.move)}</td><td>${m.a_s.toFixed(1)} s</td><td>${m.b_s.toFixed(1)} s</td>` +
-      `<td class="${m.slow ? "slow" : ""}">${m.diff_s >= 0 ? "+" : ""}${m.diff_s.toFixed(1)} s</td></tr>`).join("");
+  $("compare-moves").innerHTML = `<tr><th>Move</th><th>${esc(tag("a"))}</th><th>${esc(tag("b"))}</th><th>Difference</th></tr>` +
+    r.moves.map((m) => `<tr><td>${esc(m.move)}</td><td>${m.a_s.toFixed(1)} s</td>` + (m.b_s === null
+      ? `<td class="off">not reached</td><td></td>`
+      : `<td>${m.b_s.toFixed(1)} s</td>` + (m.fall
+        ? `<td class="slow">came off here</td>`
+        : `<td class="${m.slow ? "slow" : ""}">${m.diff_s >= 0 ? "+" : ""}${m.diff_s.toFixed(1)} s</td>`)) +
+      `</tr>`).join("");
   $("compare-results").hidden = false;
 }
 

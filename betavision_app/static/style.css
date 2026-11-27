@@ -294,3 +294,14 @@ code { font: 12px var(--mono); background: var(--wall); border-radius: 4px; padd
 .compare-list li.same { color: var(--muted); }
 .compare-list li[data-t] { cursor: pointer; }
 #compare-moves td.slow { font-weight: 700; color: var(--you); }
+#compare-moves td.off { color: var(--muted); }
+.compare-pick { align-items: flex-end; }
+.compare-fell { display: flex; flex-direction: column; gap: 4px; flex: 1 1 260px; }
+.compare-key { display: grid; gap: 10px; }
+.compare-key .key-item { background: var(--surface); border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; }
+.compare-key .key-item[data-t] { cursor: pointer; }
+.compare-key .key-item[data-t]:hover { border-color: var(--dash); }
+.compare-key .k { font-size: 13px; color: var(--muted); }
+.compare-key .v { font-size: 20px; font-weight: 800; letter-spacing: -0.01em; margin: 2px 0 6px; }
+.compare-key ul { margin: 0; padding-left: 18px; }
+.compare-key .t { font-size: 12px; color: var(--muted); }

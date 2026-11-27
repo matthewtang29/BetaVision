@@ -256,3 +256,42 @@ def test_running_comparison_keeps_the_job(jobs_mod, open_job):
     assert job.busy() and w.remove(job.id) and job.dir.exists() and job.discard
     job.compare["state"] = "done"
     assert job.free() and not job.dir.exists()
+
+
+def test_compare_passes_which_climb_fell(client, video, monkeypatch):
+    c, server = client
+    jid = upload(c, video)
+    job = server.worker.jobs[jid]
+    job.state, job.holds = "done", [{"id": 1, "contour": [[0, 0], [9, 0], [9, 9]]}]
+    got = []
+    monkeypatch.setattr(server.jobs, "start_compare", lambda job, dest, fell=None: got.append(fell))
+    r = c.post(f"/api/jobs/{jid}/compare", files={"file": ("b.avi", video.read_bytes())}, data={"fell": "both"})
+    assert r.status_code == 422 and got == []
+    for fell, want in (("b", "b"), ("a", "a"), ("", None)):
+        assert c.post(f"/api/jobs/{jid}/compare", files={"file": ("b.avi", video.read_bytes())},
+                      data={"fell": fell}).status_code == 200
+        assert got[-1] == want
+    assert c.post(f"/api/jobs/{jid}/compare", files={"file": ("b.avi", video.read_bytes())}).status_code == 200
+    assert got[-1] is None
+
+
+def test_comparison_panel_summary_with_a_fall(jobs_mod):
+    from types import SimpleNamespace
+    moves = [{"move": "left hand to hold 5", "kind": "move", "a_t": 1.0, "a_s": 1.0, "reached": True, "b_t": 1.0,
+              "b_s": 2.0, "diff_s": 1.0, "fall": False, "score": 1.0, "reasons": []},
+             {"move": "right hand to hold 6", "kind": "move", "a_t": 2.0, "a_s": 1.0, "reached": True, "b_t": 3.0,
+              "b_s": 0.1, "diff_s": -0.9, "fall": True, "score": 1.5, "reasons": []},
+             {"move": "left foot to hold 7", "kind": "move", "a_t": 3.0, "a_s": 1.0, "reached": False, "b_t": None,
+              "b_s": None, "diff_s": None, "fall": False, "score": 0.0, "reasons": []}]
+    s = {"a": {"fps": 30.0, "video": "a.mp4"}, "b": {"video": "b.mp4"}, "fell": "b",
+         "names": {"a": "the send", "b": "the fall attempt"},
+         "key_move": {"move": "left hand to hold 5", "a_t": 1.0, "b_t": 1.0, "score": 1.0, "reasons": ["x"],
+                      "summary": "x", "fall": False},
+         "fall_point": {"move": "right hand to hold 6", "a_t": 2.1, "b_t": 3.1, "lead_in_from_a_t": 0.6,
+                        "lead_in_mean_deg": 5.0, "lead_in": "y", "reasons": []},
+         "registration": {"inliers": 1, "b_to_a": []}, "hold_sequences": [], "moves": moves,
+         "posture_sections": [], "path": [[i, i] for i in range(70)]}
+    r = jobs_mod.summarize_compare(SimpleNamespace(id="j"), s)
+    assert [m["slow"] for m in r["moves"]] == [True, False, False]   # the fall move and the unreached one aren't "slow"
+    assert r["key_move"]["video_t"] == 1.0 and r["fall_point"]["video_t"] == 0.6
+    assert r["names"]["b"] == "the fall attempt" and r["fell"] == "b"
