@@ -21,8 +21,8 @@
 - **The climber is never a hold.** MediaPipe's person mask is cut out of the picker. A click on the climber, on bare wall or on a hold that's already selected adds nothing and says why, and right-click deletes stay deleted when you change the tolerance.
 - **Volumes handled like gym rules.** The big geometric volumes are found automatically and always count; off-route holds bolted onto them are cut out.
 - **Works with a handheld phone.** The camera is tracked frame by frame, so outlines stay on their holds while you pan, tilt or zoom. For a tall route, BetaVision picks a few sharp frames that between them show the whole wall.
-- **Full-body pose tracking.** 16 climbing-relevant joints per frame, drawn as a skeleton (left side blue, right side orange), with elbow, knee and hip angles.
-- **Hold-by-hold sequence.** Which hand or foot was on which hold, and when. Click a move to jump to it in the video.
+- **Full-body pose tracking.** 18 climbing-relevant joints per frame (shoulders, elbows, wrists, index knuckles, hips, knees, ankles, heels, toes), drawn as a skeleton (left side blue, right side orange), with elbow, knee and hip angles.
+- **Hold-by-hold sequence.** Which hand or foot was on which hold, and when. A hand counts as on a hold when its index-finger knuckle is inside the hold's outline (a foot: its toe tip), and a contact shorter than about 0.2 s is treated as tracking jitter. Click a move to jump to it in the video.
 - **Possible off-route touches.** Holds of other colours are outlined too. A hand or foot that rests on one for about 0.6 s, held still on the wall, is flagged in the video, the results and the CSV. A limb swinging past a hold, feet smearing on bare wall, and anything on a volume aren't flagged.
 - **Compare two climbs of the same route.** The second video can be filmed from elsewhere: its wall is matched to the first video's, the two climbs are lined up move by move with dynamic time warping, and you get a side-by-side video plus where the hold sequences, the time per move and the posture differ.
 - **A library of your climbs.** Each analysis saves a small record (no video) of the route and the hold sequence. Name the route and records of it are grouped, showing the sequence most climbs used and the fastest send.
@@ -57,7 +57,7 @@ video ──► camera tracking (optical flow + ORB re-anchoring) ─► homogra
             │  automatic ─► grey polygons + straight edges ─► volumes (minus off-route holds)
             ▼
           MediaPipe Pose (VIDEO mode, frame by frame)
-            │  33 landmarks ─► 16 joints, joint angles
+            │  33 landmarks ─► 18 joints, joint angles
             ▼
           outlines warped into each frame ─► contact check: hand/foot ↔ hold, else volume
             │  else inside an off-route hold? ─► held still ≥ ~0.6 s ─► possible off-route touch
@@ -231,7 +231,7 @@ pip install -r requirements.txt pytest httpx
 python -m pytest -q tests
 ```
 
-The tests generate a small synthetic wall video, so no footage is needed. GitHub Actions runs them on Windows and Linux, and checks that the Windows launcher sets up once and then reuses its install.
+The 142 tests generate small synthetic wall videos (a plain beige wall, a few red holds), so no footage is needed. GitHub Actions runs them on Windows and Linux, and checks that the Windows launcher sets up once and then reuses its install.
 
 ## Accuracy (synthetic test walls)
 
@@ -257,7 +257,7 @@ Results on 16 walls (seeds 0 to 15, none used to tune the code):
 
 These measure the picker and tracking code alone, not `lock_on` fine-tuning or pose. The holds are cleaner than real ones (no texture, no two holds touching), so expect real gym footage to do worse.
 
-On 40 clicks across 6 real gym videos (`tools/eval_colour_pick.py`), the clicked hold was in the result every time. Off-route touch flags, checked frame by frame on three real handheld clips: one flag, correct, and no false alarms; that's too few clips to give a rate.
+On 40 clicks across 6 real gym videos (`tools/eval_colour_pick.py`), the clicked hold was in the result every time (25 of 40 before the picker was reworked). The script saves a picture of each click's outlines, and those were checked by eye for missed and wrong holds; the per-click results are in `tools/eval_colour_pick_notes.md`. Off-route touch flags, checked frame by frame on three real handheld clips: one flag, correct, and no false alarms; that's too few clips to give a rate.
 
 ## Limitations
 
@@ -280,6 +280,8 @@ On 40 clicks across 6 real gym videos (`tools/eval_colour_pick.py`), the clicked
 - [x] Local drag-and-drop web app, installable like a desktop app
 - [x] Flag off-route hold touches in the video
 - [ ] Compare two climbers on the same route (normalized joints + dynamic time warping). First version in `climb_compare.py` and the web app; not yet tried on two climbs of the same route (see [Comparing two climbs](#comparing-two-climbs))
+- [ ] Send against fall: say which techniques the climb that sent used and the one that fell didn't
+- [ ] Recognise techniques (heel hook, drop knee, flag...) with a model trained on 30 to 50 clips annotated in CVAT
 - [ ] Native iOS app (Swift, AVFoundation, Apple Vision)
 - [ ] Beta suggestions learned from recorded move sequences (recording and a first read side exist, see [The climb library](#the-climb-library); the learning needs many recorded climbs of a route)
 
