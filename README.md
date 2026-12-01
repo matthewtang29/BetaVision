@@ -47,6 +47,40 @@ I built BetaVision because I loved rock climbing with my high school friends, an
 
 ## How it works
 
+**Finding holds in one click**
+- Gym routes are colour-coded → click one hold and it finds every hold of that colour
+- Outlines the clicked hold first w/ GrabCut, then measures its colour over the whole hold (leaving out chalk, highlights and shadow, so it doesn't matter where you click)
+- Matches other holds by hue in CIELAB (a colour space that's closer to how your eyes see colour) + by how much they stand out from the wall
+- The climber is cut out w/ MediaPipe's person mask, so your shirt never turns into a hold
+- Grey, white and cream holds are the hardest (they blend into the wall) → anything it misses, just click it in yourself
+
+**Volumes**
+- Automatic → finds the big geometric blocks as grey shapes w/ straight edges
+- Follows gym rules: volumes count for every route, and off-route holds bolted onto one get cut out
+
+**Keeping up with a handheld camera**
+- Whoever's filming pans and zooms the whole time → outlines from the first frame would slide off the holds within seconds
+- Homography (a 3x3 matrix that maps the flat wall from one camera angle to another) keeps them lined up
+- Optical flow measures the camera moving frame to frame → smooth, but drifts slowly
+- Every 8 frames it re-anchors by matching distinctive points on the wall (ORB) so the drift doesn't build up
+- Tall route? It picks a few sharp frames that together show the whole wall, so you can mark it all at once
+
+**Body tracking and contact**
+- MediaPipe Pose finds 33 landmarks → I keep the 18 that matter for climbing (shoulders, elbows, wrists, knuckles, hips, knees, ankles, heels, toes)
+- Gives the skeleton + elbow, knee and hip angles
+- Contact only uses 4 points: each index-finger knuckle and each toe tip
+- Inside a hold's outline for 0.2 s+ → that's a move
+- Resting on a hold of another colour for ~0.6 s → flagged as a possible off-route touch
+- Limitation: 2D only (1 camera), so a hand held still in front of a hold looks the same as one on it
+
+**Comparing two climbs**
+- Lines up two videos of the same route move by move w/ dynamic time warping → a slow and a fast climber get compared at the same point on the route
+- The second video can be filmed from somewhere else → its wall gets matched to the first one's, so you only mark the route once
+- Side-by-side video w/ the second climber as a ghost skeleton + where the holds, timing and posture differ
+- One attempt fell? It points out the move that was most different
+
+**The whole pipeline**
+
 ```
 video ──► camera tracking (optical flow + ORB re-anchoring) ─► homography per frame
             │  camera moved? ─► pick a few sharp keyframes that cover the whole wall
@@ -225,6 +259,13 @@ Your videos never leave your computer.
 - The climb library keeps one small record per analysis (the route and the hold sequence, no video or pictures) in `~/.climb_analyzer/library`, outside the project folder. Turn it off with `--no-record` or the *Save this climb to my library* checkbox; delete a file there to forget a climb.
 
 ## Testing
+
+How I tested it:
+- **142 automated tests** → tiny fake videos (eg. a beige wall w/ a few red holds) give a pass/fail so new code doesn't break a feature that already worked. GitHub Actions runs them on Windows and Linux
+- **My own gym videos** → 40 hold clicks across 6 real videos, re-run on every new version of the hold picker. Clicked hold found 40/40 (was 25/40 before I rebuilt it), then I check the saved pictures by hand for misses
+- **Computer-generated walls** → a script draws walls w/ uneven lighting, chalk, seams, bolt holes and volumes, and records where every hold is and its colour → run BetaVision → score it against the real answer (results [below](#accuracy-synthetic-test-walls))
+
+Run the tests:
 
 ```bash
 pip install -r requirements.txt pytest httpx
