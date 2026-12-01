@@ -78,8 +78,8 @@ video ──► camera tracking (optical flow + ORB re-anchoring) ─► homogra
 | `climb_pose.py` | Pose tracking: skeleton, joint angles, model download. |
 | `betavision_app/` | The local web app: a FastAPI server plus one page, wrapping the same analysis code. |
 | `run_betavision.bat` | Windows launcher and installer for the web app. |
-| `tests/` | pytest suite (web API, upload limits, CLI, caches, off-route rules, comparison, library). |
-| `tools/` | Evaluation scripts: `eval_colour_pick.py` re-runs fixed hold clicks on real videos; `bench_lock_on.py` times hold lock-on. |
+| `tests/` | pytest suite (web API, upload limits, CLI, caches, off-route rules, comparison, library, synthetic wall generator). |
+| `tools/` | Evaluation scripts: `eval_colour_pick.py` re-runs fixed hold clicks on real videos; `synth_wall.py` and `eval_synthetic.py` generate walls with known answers and score the picker and tracking on them; `bench_lock_on.py` times hold lock-on. |
 
 ## How to run
 
@@ -235,17 +235,29 @@ The tests generate a small synthetic wall video, so no footage is needed. GitHub
 
 ## Accuracy (synthetic test walls)
 
-Measured on 16 generated walls with uneven lighting, chalk, panel seams, bolt holes and 3 to 4 multi-face volumes each:
+`tools/synth_wall.py` draws fake walls whose answers are known: a textured wall with panel seams, bolt holes, uneven lighting, 55 to 75 shaded holds in ten colours (some chalked, none touching) and 3 to 4 grey multi-face volumes with holds bolted onto them. Because the program places every hold and volume, the picker's output can be scored without anyone annotating by hand. `tools/eval_synthetic.py` clicks one hold of each colour the way the web app does and compares what's found with the truth. A true hold counts as found when a found outline contains its centre. A found outline that contains no true hold of the clicked colour counts as false. It also checks volumes, cut-outs, off-route holds, and camera tracking on two simulated handheld pans with known camera motion.
+
+```bash
+python tools/eval_synthetic.py        # 16 walls + 2 pan videos, about 2 minutes; pictures in eval_out/synthetic/
+```
+
+Results on 16 walls (seeds 0 to 15, none used to tune the code):
 
 | What | Result |
 |---|---|
-| Volumes found (10 walls not used for tuning) | 34 / 35, 0 false detections, ~89% outline overlap |
-| Coloured holds found (red / blue / green), on wall and on volumes | 100% |
-| Off-route holds on volumes cut out | 29 / 31, route holds wrongly cut: 0 / 36 |
-| Grey holds found | ~46% (measured before the hold-segmenting picker; *Just this hold* for the rest) |
-| Outline position while panning (rough handheld shake, blur, zoom, tilt) | median ~2 px off, worst frame ~15 px; without tracking: ~500 px |
+| Route-colour holds (red / blue / green), one click each | 378 / 386 (98%), 0 false; on volumes 24 / 29 |
+| Other coloured holds (yellow / orange / pink / purple) | 452 / 460 (98%), 13 false |
+| Black holds | 95 / 99 (96%), 0 false |
+| Grey holds | 64 / 92 (70%), 44 false; 5 of 16 clicks rejected as bare wall |
+| White holds | 61 / 109 (56%), 6 false; 2 of 16 clicks rejected as bare wall |
+| Volumes found | 50 / 55, 1 false, median outline overlap (IoU) 0.92; on one brightly lit wall all 4 volumes merged into one outline |
+| Off-route holds on volumes cut out (each route colour in turn) | 258 / 286 (90%); route holds wrongly cut: 0 / 26 |
+| Coloured off-route holds on the plain wall (each route colour in turn) | 1801 / 1848 (97%), 0 false; route holds marked off-route: 0 |
+| Outline position while panning (2 videos, 150 frames at 720 × 1280: drift, shake, zoom, roll, tilt, motion blur), holds marked on the keyframes | median 1.2 to 1.6 px, worst frame 5.7 to 8.3 px; without tracking ~570 to 620 px |
 
-Real gym footage will vary. On 40 clicks across 6 real gym videos (`tools/eval_colour_pick.py`), the clicked hold was in the result every time. Off-route touch flags, checked frame by frame on three real handheld clips: one flag, correct, and no false alarms; that's too few clips to give a rate.
+These measure the picker and tracking code alone, not `lock_on` fine-tuning or pose. The holds are cleaner than real ones (no texture, no two holds touching), so expect real gym footage to do worse.
+
+On 40 clicks across 6 real gym videos (`tools/eval_colour_pick.py`), the clicked hold was in the result every time. Off-route touch flags, checked frame by frame on three real handheld clips: one flag, correct, and no false alarms; that's too few clips to give a rate.
 
 ## Limitations
 
