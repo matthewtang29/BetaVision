@@ -22,7 +22,7 @@
 - **Volumes handled like gym rules.** The big geometric volumes are found automatically and always count; off-route holds bolted onto them are cut out.
 - **Works with a handheld phone.** The camera is tracked frame by frame, so outlines stay on their holds while you pan, tilt or zoom. For a tall route, BetaVision picks a few sharp frames that between them show the whole wall.
 - **Full-body pose tracking.** 18 climbing-relevant joints per frame (shoulders, elbows, wrists, index knuckles, hips, knees, ankles, heels, toes), drawn as a skeleton (left side blue, right side orange), with elbow, knee and hip angles.
-- **Hold-by-hold sequence.** Which hand or foot was on which hold, and when. A hand counts as on a hold when its index-finger knuckle is inside the hold's outline (a foot: its toe tip), and a contact shorter than about 0.2 s is treated as tracking jitter. Click a move to jump to it in the video.
+- **Hold-by-hold sequence.** Which hand or foot was on which hold, and when. A hand counts as on a hold when its index-finger knuckle is inside or right next to the hold's outline (a foot: its toe tip), and a contact shorter than about 0.2 s is treated as tracking jitter. Click a move to jump to it in the video.
 - **Possible off-route touches.** Holds of other colours are outlined too. A hand or foot that rests on one for about 0.6 s, held still on the wall, is flagged in the video, the results and the CSV. A limb swinging past a hold, feet smearing on bare wall, and anything on a volume aren't flagged.
 - **Compare two climbs of the same route.** The second video can be filmed from elsewhere: its wall is matched to the first video's, the two climbs are lined up move by move with dynamic time warping, and you get a side-by-side video plus where the hold sequences, the time per move and the posture differ.
 - **A library of your climbs.** Each analysis saves a small record (no video) of the route and the hold sequence. Name the route and records of it are grouped, showing the sequence most climbs used and the fastest send.
@@ -69,7 +69,7 @@ I built BetaVision because I loved rock climbing with my high school friends, an
 - MediaPipe Pose finds 33 landmarks → I keep the 18 that matter for climbing (shoulders, elbows, wrists, knuckles, hips, knees, ankles, heels, toes)
 - Gives the skeleton + elbow, knee and hip angles
 - Contact only uses 4 points: each index-finger knuckle and each toe tip
-- Inside a hold's outline for 0.2 s+ → that's a move
+- Inside or right next to a hold's outline for 0.2 s+ → that's a move
 - Resting on a hold of another colour for ~0.6 s → flagged as a possible off-route touch
 - Limitation: 2D only (1 camera), so a hand held still in front of a hold looks the same as one on it
 
