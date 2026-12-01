@@ -107,7 +107,7 @@ def test_picker_flow_and_bad_input(client, wall_video):
         r = client.post(f"/api/jobs/{job_id}/holds", json={"frame": 0, **bad})
         assert r.status_code in (400, 422), (bad, r.status_code)
     r = client.post(f"/api/jobs/{job_id}/holds", json={"frame": 500})
-    assert r.status_code == 400 and "24 frames" in r.json()["detail"]
+    assert r.status_code == 400 and "0 to 23" in r.json()["detail"]
 
     assert client.post(f"/api/jobs/{job_id}/start", json={"model": "huge"}).status_code == 422
     assert client.delete(f"/api/jobs/{job_id}").status_code == 200
@@ -117,13 +117,16 @@ def test_picker_flow_and_bad_input(client, wall_video):
 
 def test_picker_cache_stays_within_budget(wall_video, tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "WORKSPACE", tmp_path / "ws")
-    monkeypatch.setattr(jobs, "CACHE_MB", 2)              # a 480x360 colour picture is ~2 MB
+    budget = 8 * 1024 * 1024                              # a 480x360 frame's colour data is a few MB
+    monkeypatch.setattr(jobs, "CACHE_BYTES", budget)
     jobs.reset_workspace()
     job = jobs.Job("wall.mp4")
     job.input.write_bytes(wall_video.read_bytes())
     job.open(still=True)
     for i in range(10):
         job.lab(i)
-    assert job.cache_bytes <= 2 * 1024 * 1024 and len(job.cache) == 1
+    assert job.cache.nbytes() <= budget and 0 < len(job.cache) < 10 * 2
     job.release()
-    assert job.cache_bytes == 0 and job.frame(0) is None
+    assert job.cache.nbytes() == 0 and job.reader is None
+    with pytest.raises(jobs.PickerError):
+        job.frame(0)

@@ -7,32 +7,42 @@ and a small JSON API:
   POST   /api/jobs/{id}/holds           picker state -> detected holds + volumes (preview)
   POST   /api/jobs/{id}/start           start the analysis in the background
   GET    /api/jobs/{id}                 status / progress / results (the page polls this)
-  DELETE /api/jobs/{id}                 delete the video and everything made from it
+  DELETE /api/jobs/{id}                 delete the video and everything made from it (Start over / Delete)
   GET    /api/jobs/{id}/video           annotated H.264 video (inline)
   GET    /api/jobs/{id}/download        the same video as a download
   GET    /api/jobs/{id}/csv             per-frame data
+  POST   /api/jobs/{id}/compare         upload a second climb of the route and compare it (background)
+  GET    /api/jobs/{id}/compare/video   the side-by-side comparison video (H.264)
+  GET    /api/jobs/{id}/compare/check   the route drawn on the second video (registration check)
+  GET    /api/library                   library path, whether saving is on by default, named routes
+  GET    /api/library/route?name=...    most common sequences + fastest topped climb of a route
+  GET    /api/limits                    upload limits, so the page can check a file before sending it
 
 Only this computer's own pages may use the API: requests from other websites
 (Origin) or other host names (Host, against DNS rebinding) are refused.
 """
 
-import shutil
+import re
 import traceback
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
-from fastapi import FastAPI, File, Form, HTTPException, Path as PathParam, Query, Request, UploadFile
+import cv2
+from fastapi import Body, FastAPI, File, Form, HTTPException, Path as PathParam, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
 from . import jobs
+from .jobs import lib
 
 STATIC = Path(__file__).resolve().parent / "static"
 MODELS = ("lite", "full", "heavy")
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 allowed_hosts = set(LOCAL_HOSTS)     # __main__ adds --host if you serve on another address
+PICKER_KEYS = {"frame", "frames", "tol", "min_size", "auto", "manual", "deleted", "off_deleted", "cuts_deleted",
+               "starts", "end", "vols_manual", "vols_deleted"}
 
 app = FastAPI(title="BetaVision", docs_url=None, redoc_url=None, openapi_url=None)
 worker = jobs.Worker()
@@ -64,77 +74,47 @@ async def only_this_computer(request: Request, call_next):
     return await call_next(request)
 
 
+@app.exception_handler(jobs.PickerError)
+def bad_picker(_: Request, e: jobs.PickerError):
+    return JSONResponse({"detail": str(e)}, status_code=400)
+
+
+@app.exception_handler(jobs.JobBusy)
+def busy(_: Request, e: jobs.JobBusy):
+    return JSONResponse({"detail": str(e)}, status_code=409)
+
+
 def get_job(job_id):
-    job = worker.jobs.get(job_id)
+    job = worker.get(job_id)
     if job is None:
         raise HTTPException(404, "That climb isn't here any more. The app may have restarted, so upload it again.")
     return job
 
 
-# ------------------------------------------------------------------ the picker's state (see jobs.Job.build_route)
-Coord = Annotated[int, Field(ge=-100_000, le=100_000)]
-FrameNo = Annotated[int, Field(ge=0, le=10_000_000)]
-Point = Annotated[list[Coord], Field(min_length=2, max_length=3)]     # [x, y] or [x, y, frame]
-
-
-class Strict(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-
-class Click(Strict):
-    x: Coord
-    y: Coord
-    frame: FrameNo | None = None
-
-
-class ManualVolume(Strict):
-    kind: Literal["click", "poly"]
-    x: Coord | None = None
-    y: Coord | None = None
-    points: Annotated[list[Annotated[list[Coord], Field(min_length=2, max_length=2)]],
-                      Field(min_length=3, max_length=500)] | None = None
-    frame: FrameNo | None = None
-
-
-class PickerState(Strict):
-    frame: FrameNo = 0
-    frames: Annotated[list[FrameNo], Field(max_length=200)] | None = None
-    tol: Annotated[int, Field(ge=1, le=100)] = 22
-    min_size: Annotated[int, Field(ge=0, le=100)] = 3
-    auto: Annotated[list[Click], Field(max_length=200)] = []
-    manual: Annotated[list[Click], Field(max_length=500)] = []
-    deleted: Annotated[list[Point], Field(max_length=1000)] = []
-    starts: Annotated[list[Point], Field(max_length=2)] = []
-    end: Point | None = None
-    vols_manual: Annotated[list[ManualVolume], Field(max_length=200)] = []
-    vols_deleted: Annotated[list[Point], Field(max_length=500)] = []
-
-
-def picker_dict(job, picker):
-    """The validated state as the plain dict build_route expects, after checking it fits this video."""
-    st = picker.model_dump(exclude_none=True)
+def clean_picker(job, picker):
+    """The page's picker state, checked (jobs.clean_picker). Unknown keys are refused so a
+    typo or an out-of-date page fails loudly instead of being silently ignored."""
+    if not isinstance(picker, dict):
+        raise HTTPException(400, "The picker state should be an object.")
+    extra = sorted(set(picker) - PICKER_KEYS)
+    if extra:
+        raise HTTPException(400, f"Unknown picker field: {', '.join(extra)}.")
     if job.reader is None:
         raise HTTPException(409, "That video was closed. Upload it again.")
-    n = job.reader.total
-    frames = [st["frame"], *st.get("frames", [])]
-    frames += [c["frame"] for key in ("auto", "manual", "vols_manual") for c in st[key] if "frame" in c]
-    frames += [p[2] for key in ("deleted", "starts", "vols_deleted") for p in st[key] if len(p) > 2]
-    if any(f >= n for f in frames):
-        raise HTTPException(400, f"The video only has {n} frames.")
-    for v in st["vols_manual"]:
-        if (v["kind"] == "poly") != ("points" in v) or (v["kind"] == "click" and ("x" not in v or "y" not in v)):
-            raise HTTPException(400, "A volume needs either a click (x, y) or its corners (points).")
-    return st
+    return job.clean_picker(picker)
 
 
-class StartRequest(Strict):
-    picker: PickerState | None = None   # None = skip holds, body tracking only
+class StartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    picker: dict | None = None      # None = skip holds, body tracking only
     model: Literal["lite", "full", "heavy"] = "full"
     notes: Annotated[str, Field(max_length=20_000)] = ""   # sticky notes, one per line (as in a --notes file)
-    lock: bool = True                   # fine-tune each hold per frame (CLI: unless --no-lock)
+    lock: bool = True               # fine-tune each hold per frame (CLI: unless --no-lock)
+    off_route: bool = True          # flag possible off-route touches (CLI: unless --no-off-route)
+    record: bool = True             # keep a climb record in the library (CLI: unless --no-record)
+    route_name: Annotated[str, Field(max_length=200)] = ""   # name of the route, groups records of the same route
 
 
-# ------------------------------------------------------------------ routes
 @app.post("/api/upload")
 def upload(request: Request, file: UploadFile = File(...), still: bool = Form(False)):
     limit = jobs.MAX_UPLOAD_MB * 1024 * 1024
@@ -192,13 +172,15 @@ def frame(job_id: str, i: Annotated[int, PathParam(ge=0)], w: Annotated[int | No
 
 
 @app.post("/api/jobs/{job_id}/holds")
-def holds(job_id: str, picker: PickerState):
+def holds(job_id: str, picker: Any = Body(...)):
     job = get_job(job_id)
-    if job.state != "picking":
-        raise HTTPException(409, "This climb isn't ready for marking.")
-    st = picker_dict(job, picker)
+    if job.state in ("uploading", "preparing"):
+        raise HTTPException(409, "Still reading the video. Try again in a moment.")
+    st = clean_picker(job, picker)
     try:
         return job.preview(st)
+    except (jobs.PickerError, HTTPException):
+        raise
     except Exception as e:
         traceback.print_exc()
         raise HTTPException(400, f"Couldn't outline the route there ({e}).")
@@ -207,33 +189,53 @@ def holds(job_id: str, picker: PickerState):
 @app.post("/api/jobs/{job_id}/start")
 def start(job_id: str, req: StartRequest):
     job = get_job(job_id)
-    if job.state not in ("picking", "error"):
+    if job.state not in ("picking", "error"):               # quick answer; Worker.start re-checks atomically
         raise HTTPException(409, "This climb is already being analyzed.")
     try:
         notes = jobs.parse_notes(req.notes)
     except ValueError as e:
         raise HTTPException(400, f"Sticky notes: {e}")
-    st = picker_dict(job, req.picker) if req.picker else None
+    picker = clean_picker(job, req.picker) if req.picker else None     # 400 with a readable message
     try:
-        worker.start(job, st, req.model, notes, req.lock)
-    except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(400, f"Couldn't prepare the route for analysis ({e}).")
+        route_name = lib.clean_name(req.route_name)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    worker.start(job, picker, req.model, notes, req.lock, req.off_route,
+                 req.record, route_name)
     return job.status()
+
+
+@app.get("/api/library")
+def library():
+    """What the page needs for the "save to my library" option: is it on by default, where it
+    lives, and the route names already used (offered as suggestions)."""
+    records, problems = lib.read_library()
+    named, unnamed = lib.routes(records)
+    return {"enabled": lib.recording_default(), "path": str(lib.library_dir()), "climbs": len(records),
+            "routes": named, "unnamed": unnamed, "skipped": problems}
+
+
+@app.get("/api/library/route")
+def library_route(name: str):
+    """Most common hold sequence per limb and the fastest topped climb of a named route."""
+    records, _ = lib.read_library()
+    try:
+        return lib.route_report(records, name)
+    except KeyError:
+        raise HTTPException(404, f"No recorded climbs of a route called '{name}'.")
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete(job_id: str):
+    """Start over / Delete: free the job and its files. A job that is still analysing is
+    freed as soon as it stops. Already gone is fine."""
+    worker.remove(job_id)
+    return {"deleted": job_id}
 
 
 @app.get("/api/jobs/{job_id}")
 def status(job_id: str):
     return get_job(job_id).status()
-
-
-@app.delete("/api/jobs/{job_id}")
-def delete(job_id: str):
-    job = get_job(job_id)
-    if job.state in ("queued", "running"):
-        raise HTTPException(409, "Wait for the analysis to finish, then delete it.")
-    worker.discard(job)
-    return {"deleted": job_id}
 
 
 def output(job_id, attr):
@@ -259,6 +261,64 @@ def download(job_id: str):
 def csv(job_id: str):
     job, path = output(job_id, "csv")
     return FileResponse(path, media_type="text/csv", filename=f"{job.name}_analysis.csv")
+
+
+@app.post("/api/jobs/{job_id}/compare")
+def compare(job_id: str, file: UploadFile = File(...), fell: Literal["", "a", "b"] = Form("")):
+    """fell: "" when both climbs reached the top, "a" when this climb fell, "b" the uploaded one."""
+    job = get_job(job_id)
+    suffix = Path(file.filename or "").suffix.lower()
+    if suffix not in jobs.VIDEO_TYPES:
+        raise HTTPException(400, "Please choose an .mp4, .mov, .m4v or .avi video.")
+    if job.state != "done":
+        raise HTTPException(409, "Analyze this climb first, then compare.")
+    if (job.compare or {}).get("state") in jobs.COMPARE_BUSY:
+        raise HTTPException(409, "A comparison for this climb is already running.")
+    if not getattr(job, "holds", None):
+        raise HTTPException(409, "Mark the route's holds first (start over and don't skip them): the comparison "
+                                 "uses the route to find where each climb starts and ends and which hold each "
+                                 "hand and foot is on.")
+    stem = re.sub(r"[^\w\-]+", "_", Path(file.filename).stem).strip("_") or "climb_b"
+    if stem == job.name:
+        stem += "_b"
+    dest = job.dir / "compare" / f"{stem}{suffix}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    limit = jobs.MAX_UPLOAD_MB * 1024 * 1024
+    written = 0
+    with open(dest, "wb") as out:
+        while chunk := file.file.read(1024 * 1024):
+            written += len(chunk)
+            if written > limit:
+                break
+            out.write(chunk)
+    if written > limit:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(413, too_big())
+    cap = cv2.VideoCapture(str(dest))
+    ok = cap.isOpened() and cap.read()[0]
+    cap.release()
+    if not ok:
+        dest.unlink(missing_ok=True)
+        raise HTTPException(400, "Couldn't read that video. Try exporting it again as .mp4.")
+    jobs.start_compare(job, dest, fell or None)
+    return job.status()
+
+
+def compare_output(job_id, key):
+    job = get_job(job_id)
+    if (job.compare or {}).get("state") != "done" or key not in job.compare_files:
+        raise HTTPException(409, "The comparison isn't finished yet.")
+    return job.compare_files[key]
+
+
+@app.get("/api/jobs/{job_id}/compare/video")
+def compare_video(job_id: str):
+    return FileResponse(compare_output(job_id, "video"), media_type="video/mp4")
+
+
+@app.get("/api/jobs/{job_id}/compare/check")
+def compare_check(job_id: str):
+    return FileResponse(compare_output(job_id, "check"), media_type="image/jpeg")
 
 
 @app.get("/api/limits")

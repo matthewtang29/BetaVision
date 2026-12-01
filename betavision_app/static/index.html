@@ -106,13 +106,14 @@
         <div class="canvas-wrap">
           <canvas id="canvas" role="img" aria-label="A frame of your video. Click a hold to mark it; the outlines show the route found so far."></canvas>
           <div id="canvas-msg" class="canvas-msg" role="status" aria-live="polite" hidden></div>
+          <div id="canvas-busy" class="canvas-busy" role="status" aria-label="Updating the outlines" hidden><span class="spin"></span>Working…</div>
           <div class="zoom">
             <button class="round-btn small" id="zoom-in" title="Zoom in (+)" aria-label="Zoom in">+</button>
             <button class="round-btn small" id="zoom-out" title="Zoom out (−)" aria-label="Zoom out">−</button>
             <button class="round-btn small" id="zoom-fit" title="Fit (0)" aria-label="Fit the picture">⤢</button>
           </div>
         </div>
-        <p class="hint small">Right-click a wrong hold or volume to remove it. Scroll to zoom, drag to move.</p>
+        <p class="hint small">Right-click a wrong hold or volume to remove it, or an orange-red off-route outline that isn't a hold. Scroll to zoom, drag to move.</p>
         <div class="field keyframes" id="keyframes" hidden>
           <span class="field-label">Frames <span class="muted"><kbd>[</kbd> <kbd>]</kbd> previous / next</span></span>
           <div class="strip" id="strip"></div>
@@ -139,6 +140,14 @@
               <option value="heavy">Heavy · most accurate, slow</option>
             </select>
             <label class="check" id="lock-row" hidden><input type="checkbox" id="lock" checked><span>Lock each hold onto the wall <span class="muted">(slower, steadier outlines)</span></span></label>
+            <label class="check" id="offroute-row"><input type="checkbox" id="offroute" checked><span>Flag possible off-route touches <span class="muted">(a hand or foot resting on a hold of another colour)</span></span></label>
+            <label class="check" id="record-row"><input type="checkbox" id="record" checked><span>Save this climb to my library <span class="muted" id="record-where">(a small file, no video, kept in ~/.climb_analyzer/library)</span></span></label>
+          </div>
+          <div class="field" id="route-field">
+            <label class="field-label" for="route-name">Route name <span class="muted">optional</span></label>
+            <input id="route-name" type="text" maxlength="80" list="route-names" autocomplete="off" spellcheck="false" placeholder="e.g. Blue wall V3">
+            <datalist id="route-names"></datalist>
+            <p class="hint small">Climbs saved under the same name are grouped as one route. Without a name, the climb is saved on its own.</p>
           </div>
         </div>
       </div>
@@ -195,6 +204,7 @@
             <li><i class="sw end"></i>end</li>
             <li><i class="sw vol"></i>volume</li>
             <li><i class="sw cut"></i>off-route on a volume</li>
+            <li><i class="sw off"></i>off-route on the wall</li>
           </ul>
         </div>
 
@@ -235,12 +245,50 @@
           <p class="hint small">Across all frames where the climber was tracked.</p>
           <table id="angles" class="angles"></table>
         </div>
+        <div class="panel compare-panel" id="compare-panel">
+          <div class="section-head"><h2>Compare with another climb</h2><span id="compare-meta" class="mono meta"></span></div>
+          <p class="hint small">Another video of the same route: a friend's attempt, or your next one. It can be filmed from somewhere else; BetaVision matches its wall to this one and uses the route you marked here (so the route has to be marked). The two climbs are lined up move by move, so a faster and a slower climber are compared at the same point of the route.</p>
+          <div id="compare-pick" class="compare-pick">
+            <label class="compare-fell"><span class="hint small">Did either climb fall?</span>
+              <select id="compare-fell">
+                <option value="">No, both reached the top</option>
+                <option value="b">The second video fell (this one sent)</option>
+                <option value="a">This climb fell (the second video sent)</option>
+              </select>
+            </label>
+            <label class="btn outline" for="compare-file">Choose second video</label>
+            <input id="compare-file" type="file" accept=".mp4,.mov,.avi,video/*" hidden>
+          </div>
+          <div id="compare-progress" class="progress-block" hidden>
+            <div class="progress-label"><span id="compare-stage">Uploading…</span><span id="compare-pct">0%</span></div>
+            <div class="bar"><div id="compare-bar"></div></div>
+          </div>
+          <p id="compare-error" class="error" hidden></p>
+          <div id="compare-results" hidden>
+            <div id="compare-key" class="compare-key"></div>
+            <div class="player"><video id="compare-player" controls playsinline preload="metadata"></video></div>
+            <p class="hint small">Left: this climb (A), with the second climber as a green ghost on this wall. Right: the second video (B). <a id="compare-check" target="_blank" rel="noopener">Check the wall match</a> (the route drawn on the second video) before trusting the rest.</p>
+            <div class="stats" id="compare-stats"></div>
+            <div class="section-head"><h2>Hold sequences</h2></div>
+            <ul id="compare-seqs" class="moves compare-list"></ul>
+            <div class="section-head"><h2>Where the posture differs most</h2><span class="mono meta">click to jump there</span></div>
+            <ul id="compare-posture" class="moves compare-list"></ul>
+            <div class="section-head"><h2>Time per move</h2><span class="mono meta" id="compare-moves-meta">A's moves, B over the same stretch</span></div>
+            <table id="compare-moves" class="angles"></table>
+          </div>
+        </div>
       </div>
 
       <aside class="results-side">
         <div class="section-head"><h2>Hold sequence</h2><span id="moves-count" class="mono meta"></span></div>
         <p class="hint small">Each hand or foot that stayed on a hold for at least 0.2 s. Click a row to jump there.</p>
         <ol id="moves" class="moves"></ol>
+        <div id="offroute-block" hidden>
+          <div class="section-head"><h2>Possible off-route touches</h2><span id="offroute-count" class="mono meta"></span></div>
+          <p class="hint small">A hand or foot that rested on a hold that isn't on the route for about 0.6 s or more. Check the video: pose tracking is 2D, so a limb in front of a hold can look like it's on it. Click a row to jump there.</p>
+          <ul id="offroute-list" class="moves offroute-list"></ul>
+        </div>
+        <p id="library-note" class="hint small" hidden></p>
         <div id="notes-block" hidden>
           <div class="section-head"><h2>Sticky notes</h2></div>
           <ul id="notes-list" class="moves notes-list"></ul>
@@ -263,7 +311,7 @@
   </section>
 </main>
 
-<footer class="site" id="privacy-note">Everything stays on this computer: your video is never uploaded to the internet. Videos are deleted when you press Delete, or the next time BetaVision starts.</footer>
+<footer class="site" id="privacy-note">Everything stays on this computer: your video is never uploaded to the internet. Videos are deleted when you press Delete, or the next time BetaVision starts; saved climb records (no video) are kept.</footer>
 <script src="app.js"></script>
 </body>
 </html>

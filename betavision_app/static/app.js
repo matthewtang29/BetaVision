@@ -8,11 +8,11 @@ const STEPS = ["step-upload", "step-holds", "step-run", "step-results", "step-er
 const VIDEO_EXT = [".mp4", ".mov", ".m4v", ".avi"];
 let limits = { max_upload_mb: 2048, max_minutes: 10 };   // replaced by the server's own limits below
 fetch("/api/limits").then((r) => r.json()).then((l) => (limits = l)).catch(() => {});
-const COLORS = { auto: "#3fae5a", manual: "#9b6bd6", start: "#1fb8c9", end: "#d0473b", vol: "#ebebeb", cut: "#ff69b4" };
+const COLORS = { auto: "#3fae5a", manual: "#9b6bd6", start: "#1fb8c9", end: "#d0473b", vol: "#ebebeb", cut: "#ff69b4", off: "#ff4500" };
 
 let job = null;          // {id, name, frames, fps, width, height, keyframes, camera_moved}
 let P = null;            // picker state sent to the server (see jobs.Job.build_route)
-let holds = [], vols = [], skippedVols = 0;
+let holds = [], vols = [], offs = [], skippedVols = 0;   // offs: off-route holds on the wall (this frame's pixels)
 let mode = "AUTO", tag = null, poly = [], history = [];
 let img = new Image(), view = { s: 1, ox: 0, oy: 0, fit: 1 };
 let pollTimer = null, jobId = null;
@@ -51,7 +51,7 @@ async function api(path, body) {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
   });
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.detail || `Something went wrong (${r.status})`);
+  if (!r.ok) throw new Error(typeof data.detail === "string" && data.detail ? data.detail : `Something went wrong (${r.status})`);
   return data;
 }
 
@@ -171,8 +171,9 @@ function startPicker(info) {
   job = info;
   const first = job.keyframes ? job.keyframes[0] : 0;
   P = { frame: first, frames: job.keyframes ? job.keyframes.slice() : null, tol: 22, min_size: 3,
-        auto: [], manual: [], deleted: [], starts: [], end: null, vols_manual: [], vols_deleted: [] };
-  holds = []; vols = []; history = []; poly = []; tag = null; setMode("AUTO");
+        auto: [], manual: [], deleted: [], starts: [], end: null, vols_manual: [], vols_deleted: [],
+        off_deleted: [], cuts_deleted: [] };
+  holds = []; vols = []; offs = []; history = []; poly = []; tag = null; setMode("AUTO");
   $("keyframes").hidden = $("add-frame").hidden = !job.keyframes;
   $("strip").dataset.html = "";
   $("frame").max = Math.max(0, job.frames - 1);
@@ -211,8 +212,8 @@ function goToFrame(i) {
 }
 
 // ---------- keyframes (camera moved): a few frames that between them show the whole wall
-const hasMarks = (f) => [P.auto, P.manual, P.vols_manual].some((list) => list.some((c) => c.frame === f)) ||
-  [P.deleted, P.starts, P.vols_deleted, P.end ? [P.end] : []].some((list) => list.some((p) => p[2] === f));
+const hasMarks = (f) => [P.auto, P.manual, P.vols_manual, P.deleted, P.off_deleted].some((list) => list.some((c) => c.frame === f)) ||
+  [P.starts, P.vols_deleted, P.cuts_deleted, P.end ? [P.end] : []].some((list) => list.some((p) => p[2] === f));
 
 function renderStrip() {
   if (!P.frames) return;
@@ -323,6 +324,11 @@ function draw() {
       path(e); ctx.lineWidth = 2 / view.s; ctx.strokeStyle = COLORS.cut; ctx.stroke();
     }
   }
+  ctx.setLineDash([6 / view.s, 4 / view.s]);    // off-route holds on the wall: thin dashed orange-red
+  for (const o of offs) {
+    path(o.contour); ctx.lineWidth = 1.5 / view.s; ctx.strokeStyle = COLORS.off; ctx.stroke();
+  }
+  ctx.setLineDash([]);
   for (const h of holds) {
     const color = h.role ? COLORS[h.role] : COLORS[h.source] || COLORS.auto;
     path(h.contour);
@@ -432,6 +438,10 @@ function finishPoly() {
 }
 
 function onClick(pt, right) {
+  if (!right && !tag && mode === "AUTO" && holds.some((h) => inside(h, pt))) {
+    flash("That hold is already selected, so nothing was added.");   // a new sample would only widen the match
+    return;
+  }
   pinFrame();
   if (!right && tag === "poly") {
     if (poly.length >= 3 && Math.hypot(pt[0] - poly[0][0], pt[1] - poly[0][1]) < 18 / view.s) return finishPoly();
@@ -447,11 +457,20 @@ function onClick(pt, right) {
   else {                                         // right click: delete a hold, else a volume
     const m = holds.find((h) => h.manual_index != null && inside(h, pt));
     const mv = vols.find((v) => v.manual_index != null && inside(v, pt));
+    const off = offs.find((o) => inside(o, pt));
+    const cut = vols.some((v) => (v.exclude || []).some((e) => insidePoly(e, pt)));
     if (m) {
       history.push(["unmanual", P.manual[m.manual_index], m.manual_index]);
       P.manual.splice(m.manual_index, 1);
     } else if (holds.some((h) => inside(h, pt))) {
-      P.deleted.push([...pt, P.frame]); history.push("deleted");
+      // remember the hold's OUTLINE (on this frame), so it stays deleted whatever the tolerance
+      // or colour samples do later, and never takes a different hold with it
+      const hit = holds.filter((h) => inside(h, pt)).reduce((a, b) => ((a.area || 0) <= (b.area || 0) ? a : b));
+      P.deleted.push({ x: pt[0], y: pt[1], frame: P.frame, contour: hit.contour }); history.push("deleted");
+    } else if (off) {                            // an off-route outline that isn't really a hold
+      P.off_deleted.push({ x: pt[0], y: pt[1], frame: P.frame, contour: off.contour }); history.push("off_deleted");
+    } else if (cut) {                            // a cut-out on a volume that isn't really a hold
+      P.cuts_deleted.push([...pt, P.frame]); history.push("cut_deleted");
     } else if (mv) {
       history.push(["unvol", P.vols_manual[mv.manual_index], mv.manual_index]);
       P.vols_manual.splice(mv.manual_index, 1);
@@ -470,6 +489,8 @@ function undo() {
   else if (last === "deleted") P.deleted.pop();
   else if (last === "vol_manual") P.vols_manual.pop();
   else if (last === "vol_deleted") P.vols_deleted.pop();
+  else if (last === "off_deleted") P.off_deleted.pop();
+  else if (last === "cut_deleted") P.cuts_deleted.pop();
   else if (last[0] === "starts") P.starts = last[1];
   else if (last[0] === "end") P.end = last[1];
   else if (last[0] === "unmanual") P.manual.splice(last[2], 0, last[1]);
@@ -479,37 +500,69 @@ function undo() {
 }
 
 function clearAll() {
-  Object.assign(P, { auto: [], manual: [], deleted: [], starts: [], end: null, vols_manual: [], vols_deleted: [] });
+  Object.assign(P, { auto: [], manual: [], deleted: [], starts: [], end: null, vols_manual: [], vols_deleted: [],
+                     off_deleted: [], cuts_deleted: [] });
   history = []; poly = []; setTag(null);
   renderStrip();
   refreshRoute();
 }
 
-// ask the server for outlines; ignore answers that arrive out of order
-let seq = 0, refreshTimer = null;
+// Ask the server for outlines. One request at a time: while one is out, further changes only
+// mark the state dirty, and when it comes back the LATEST state is sent (changes in between are
+// merged, so dragging the tolerance slider never queues up work on the server).
+let refreshTimer = null, inFlight = false, dirty = false;
+function setPending(on) { $("canvas-busy").hidden = !on; }
+
 function refreshRoute() {
   updateStatus();
   draw();
+  if (!job || !P) return;
+  dirty = true;
+  setPending(true);
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(async () => {
-    const mine = ++seq;
-    try {
-      const data = await api(`/api/jobs/${job.id}/holds`, P);
-      if (mine !== seq) return;
-      if (data.failed_volumes.length) {          // a V click that found no volume: drop it again
-        data.failed_volumes.slice().reverse().forEach((k) => {
-          P.vols_manual.splice(k, 1);
-          const at = history.lastIndexOf("vol_manual");
-          if (at >= 0) history.splice(at, 1);
-        });
-        flash("Couldn't find a volume there. Try its middle, or trace its corners (P).");
-        return refreshRoute();
-      }
-      holds = data.holds; vols = data.volumes; skippedVols = data.skipped_volumes;
-      updateStatus(); draw();
-      if (P.frames) renderStrip();                 // a frame's × hides once it has marks
-    } catch (e) { flash(e.message); }
-  }, 60);
+  refreshTimer = setTimeout(sendRoute, 60);
+}
+
+async function sendRoute() {
+  if (inFlight) return;                          // the running request's finish sends the latest state
+  if (!dirty || !job || !P) { dirty = false; setPending(false); return; }
+  inFlight = true; dirty = false;
+  const jid = job.id, sent = P;
+  try {
+    const data = await api(`/api/jobs/${jid}/holds`, sent);
+    if (!job || job.id !== jid || P !== sent) return;   // started over or another video meanwhile
+    const current = !dirty;                      // nothing changed while this was out
+    if (current && data.failed_volumes.length) { // a V click that found no volume: drop it again
+      data.failed_volumes.slice().reverse().forEach((k) => {
+        P.vols_manual.splice(k, 1);
+        const at = history.lastIndexOf("vol_manual");
+        if (at >= 0) history.splice(at, 1);
+      });
+      flash("Couldn't find a volume there. Try its middle, or trace its corners (P).");
+      refreshRoute();
+    } else if (current && data.rejected_auto && data.rejected_auto.length) {   // an AUTO click that wasn't on a hold
+      data.rejected_auto.slice().reverse().forEach(({ index }) => {
+        P.auto.splice(index, 1);
+        const at = history.lastIndexOf("sample");
+        if (at >= 0) history.splice(at, 1);
+      });
+      flash(data.rejected_auto[data.rejected_auto.length - 1].message);
+      renderStrip();
+      refreshRoute();
+    } else {
+      if (!data.failed_volumes.length && !(data.rejected_auto || []).length) {
+        holds = data.holds; vols = data.volumes; offs = data.off_route || []; skippedVols = data.skipped_volumes;
+        updateStatus(); draw();
+        if (P.frames) renderStrip();             // a frame's × hides once it has marks
+      }                                          // (else: the newer state that's queued sorts it out)
+    }
+  } catch (e) {
+    if (job && job.id === jid) flash(e.message);
+  } finally {
+    inFlight = false;
+    if (dirty) { clearTimeout(refreshTimer); refreshTimer = setTimeout(sendRoute, 0); }
+    else setPending(false);
+  }
 }
 
 function setMode(m) {
@@ -548,8 +601,10 @@ function updateStatus() {
   $("n-end").textContent = `End ${hasEnd ? "✓" : "—"}`;
   $("n-vols").textContent = `${vols.length} volume${vols.length === 1 ? "" : "s"}` +
     (skippedVols ? ` (${skippedVols} painted, skipped)` : "");
-  $("n-cuts").textContent = nCut ? `${nCut} off-route cut out` : "";
-  $("analyze").disabled = holds.length === 0;
+  $("n-cuts").textContent = nCut || offs.length
+    ? `Off-route: ${offs.length} on the wall` + (nCut ? `, ${nCut} cut out of volumes` : "") : "";
+  $("analyze").disabled = holds.length === 0 || starting;
+  $("skip").disabled = starting;
   $("undo").disabled = history.length === 0;
 }
 
@@ -632,16 +687,26 @@ $("analyze").addEventListener("click", () => analyze(true));
 $("skip").addEventListener("click", () => analyze(false));
 
 // ------------------------------------------------------------------ 3. run
+let starting = false;                            // a start request is out: Enter / clicks are ignored meanwhile
 async function analyze(withHolds) {
+  if (starting || !job) return;
+  starting = true;
+  $("analyze").setAttribute("aria-busy", "true");
+  updateStatus();
   $("notes-error").hidden = true;
   try {
     await api(`/api/jobs/${job.id}/start`, {
       picker: withHolds ? P : null, model: $("model").value, notes: $("notes").value, lock: $("lock").checked,
+      off_route: $("offroute").checked, record: $("record").checked, route_name: $("route-name").value.trim(),
     });
   } catch (e) {
     if (e.message.startsWith("Sticky notes")) { $("notes-error").textContent = e.message; $("notes-error").hidden = false; $("notes").focus(); }
     else flash(e.message);
     return;
+  } finally {
+    starting = false;
+    $("analyze").removeAttribute("aria-busy");
+    updateStatus();
   }
   startPolling("Reading the beta…", 3);
 }
@@ -691,6 +756,25 @@ function showResults(r) {
   $("moves-count").textContent = r.moves.length ? `${r.moves.length} move${r.moves.length === 1 ? "" : "s"}` : "";
   moves.querySelectorAll("li[data-i]").forEach((li) => onActivate(li, () => seek(r.moves[+li.dataset.i].t)));
 
+  const offr = r.off_route || [];
+  $("offroute-block").hidden = !r.off_route_enabled;
+  $("offroute-count").textContent = offr.length ? `${offr.length} flagged` : "";
+  $("offroute-list").innerHTML = offr.length ? offr.map((o, i) =>
+    `<li data-i="${i}"><span class="n">!</span>` +
+    `<span class="what"><span>${esc(o.limb)} on off-route hold ${esc(o.hold)}${o.on_volume ? ` (on volume ${esc(o.on_volume)})` : ""}</span>` +
+    `<span class="t">[${fmt(o.t)}]</span></span><span class="d">${fmt(o.dur)}</span></li>`).join("")
+    : `<li class="empty">${r.off_route_holds ? "None flagged." : "No off-route holds were found, so there was nothing to flag."}</li>`;
+  $("offroute-list").querySelectorAll("li[data-i]").forEach((li) => li.addEventListener("click", () => seek(offr[+li.dataset.i].t)));
+
+  const lb = r.library, note = $("library-note");
+  note.hidden = !lb;
+  if (lb) {
+    note.textContent = lb.saved
+      ? `Saved to your library${lb.route ? ` as “${lb.route}”` : " (no route name)"}${lb.climbs ? ` · ${lb.climbs} climb${lb.climbs === 1 ? "" : "s"} of this route` : ""}.`
+      : lb.message;
+    if (lb.saved) libraryInfo().then((l) => l && routeNames(l));     // the name just used is now a suggestion
+  }
+
   $("notes-block").hidden = !r.notes.length;
   $("notes-list").innerHTML = r.notes.map((n, i) =>
     `<li data-i="${i}" tabindex="0" role="button"><span class="n">${i + 1}</span><span class="what"><span>${esc(n.text)}</span>` +
@@ -701,15 +785,143 @@ function showResults(r) {
     ? "<tr><th>Joint</th><th>Most bent</th><th>Typical</th><th>Straightest</th></tr>" +
       r.angles.map((a) => `<tr><td>${a.joint}</td><td>${a.min}°</td><td>${a.median}°</td><td>${a.max}°</td></tr>`).join("")
     : "<tr><td>The climber wasn't tracked in any frame.</td></tr>";
+  resetCompare();
   show("step-results");
+}
+
+// ------------------------------------------------------------------ 5. compare with a second climb
+let compareTimer = null;
+
+function resetCompare() {
+  clearInterval(compareTimer);
+  $("compare-file").value = "";
+  $("compare-pick").hidden = false;
+  $("compare-progress").hidden = true;
+  $("compare-error").hidden = true;
+  $("compare-results").hidden = true;
+  $("compare-meta").textContent = "";
+  $("compare-player").removeAttribute("src");
+}
+
+function compareProgress(label, frac, busy) {
+  $("compare-progress").hidden = false;
+  $("compare-stage").textContent = label;
+  $("compare-pct").textContent = busy ? "" : `${Math.round(100 * frac)}%`;
+  $("compare-bar").style.width = `${Math.round(100 * frac)}%`;
+  $("compare-bar").parentElement.classList.toggle("busy", !!busy);
+}
+
+function compareFailed(msg) {
+  clearInterval(compareTimer);
+  $("compare-progress").hidden = true;
+  $("compare-pick").hidden = false;
+  $("compare-error").textContent = msg;
+  $("compare-error").hidden = false;
+}
+
+$("compare-file").addEventListener("change", () => {
+  const f = $("compare-file").files[0];
+  if (!f || !jobId) return;
+  $("compare-error").hidden = true;
+  $("compare-results").hidden = true;
+  $("compare-pick").hidden = true;
+  const fd = new FormData();
+  fd.append("file", f);
+  fd.append("fell", $("compare-fell").value);
+  const xhr = new XMLHttpRequest();
+  xhr.open("POST", `/api/jobs/${jobId}/compare`);
+  xhr.upload.onprogress = (e) => { if (e.lengthComputable) compareProgress("Uploading…", e.loaded / e.total); };
+  xhr.onload = () => {
+    let body = {};
+    try { body = JSON.parse(xhr.responseText); } catch (e) { /* not JSON */ }
+    if (xhr.status !== 200) return compareFailed(body.detail || `Upload failed (${xhr.status}).`);
+    pollCompare();
+  };
+  xhr.onerror = () => compareFailed("Upload failed. Is BetaVision still running?");
+  compareProgress("Uploading…", 0);
+  xhr.send(fd);
+  $("compare-file").value = "";
+});
+
+function pollCompare() {
+  clearInterval(compareTimer);
+  const id = jobId;
+  compareTimer = setInterval(async () => {
+    if (id !== jobId) return clearInterval(compareTimer);
+    let s;
+    try { s = await (await fetch(`/api/jobs/${id}`)).json(); } catch (e) { return; }
+    const c = s.compare;
+    if (!c) return;
+    if (c.state === "error") return compareFailed(c.message);
+    if (c.state === "done") {
+      clearInterval(compareTimer);
+      $("compare-progress").hidden = true;
+      $("compare-pick").hidden = false;
+      return showCompare(c.results);
+    }
+    compareProgress(c.message || "Working…", c.progress || 0, c.state === "queued" || c.stage === "encode");
+  }, 1000);
+}
+
+function cap(s) { return s ? s[0].toUpperCase() + s.slice(1) : s; }
+
+function showCompare(r) {
+  const player = $("compare-player");
+  player.src = r.video_url;
+  $("compare-check").href = r.check_url;
+  $("compare-meta").textContent = `${r.a.video} vs ${r.b.video}`;
+  const N = r.names || { a: "A", b: "B" };
+  const tag = (k) => cap(N[k].replace(/^the /, ""));            // "Send" / "Fall attempt" / "A"
+  const km = r.key_move, fp = r.fall_point;
+  let key = km
+    ? `<div class="key-item" data-t="${km.video_t}"><div class="k">Most different move</div>` +
+      `<div class="v">${esc(cap(km.move))}</div><ul>${km.reasons.map((t) => `<li>${esc(cap(t))}</li>`).join("")}</ul>` +
+      `<span class="t">A ${fmt(km.a_t)} · B ${fmt(km.b_t)} · click to watch it</span></div>`
+    : `<div class="key-item"><div class="k">Most different move</div><p>None stands out: the two climbs are close all the way.</p></div>`;
+  if (fp) {
+    key += `<div class="key-item" data-t="${fp.video_t}"><div class="k">Where ${esc(N[r.fell])} came off</div>` +
+      `<div class="v">${esc(cap(fp.move || "the start"))}</div><ul>` +
+      fp.reasons.map((t) => `<li>${esc(cap(t))}</li>`).join("") +
+      `<li>The ${fmt(fp.a_t - fp.lead_in_from_a_t)} before: ${esc(fp.lead_in)}</li></ul>` +
+      `<span class="t">A ${fmt(fp.a_t)} · B ${fmt(fp.b_t)} · click to watch the lead-in</span></div>`;
+  }
+  key += `<p class="hint small">These are differences, not causes${r.fell ? ": a fall can come from things the video can't show (pump, a slip, a spinning hold)" : ""}. Check them against the video.</p>`;
+  $("compare-key").innerHTML = key;
+  $("compare-key").querySelectorAll(".key-item[data-t]").forEach((el) =>
+    el.addEventListener("click", () => { player.currentTime = +el.dataset.t; player.play(); }));
+  $("compare-moves-meta").textContent = `${tag("a")}'s moves, ${N.b} over the same stretch`;
+  $("compare-stats").innerHTML =
+    stat(fmt(r.a.climb_s), `${tag("a")} on the route (${esc(r.a.video)})`) +
+    stat(fmt(r.b.climb_s), `${tag("b")} on the route (${esc(r.b.video)})`) +
+    stat(`${r.registration.inliers}`, `Wall features matched over ${r.registration.frame_pairs_agreeing} frame pairs`);
+  $("compare-seqs").innerHTML = r.sequences.map((q) => q.same
+    ? `<li class="same"><span>${esc(q.limb)}: same holds (${q.a.length})</span></li>`
+    : `<li><span><b>${esc(q.limb)}</b>: ${q.differences.map(esc).join("; ")}</span></li>`).join("");
+  $("compare-posture").innerHTML = r.posture.length ? r.posture.map((p, i) =>
+    `<li data-t="${p.video_t}"><span class="what"><span>${esc(cap(p.summary))}</span>` +
+    `<span class="t">A ${fmt(p.a_from)}–${fmt(p.a_to)} · B ${fmt(p.b_from)}–${fmt(p.b_to)} · ${p.mean_angle_diff_deg}° apart on average</span></span></li>`).join("")
+    : `<li class="empty">Nowhere more than 25° apart on average.</li>`;
+  $("compare-posture").querySelectorAll("li[data-t]").forEach((li) =>
+    li.addEventListener("click", () => { player.currentTime = +li.dataset.t; player.play(); }));
+  $("compare-moves").innerHTML = `<tr><th>Move</th><th>${esc(tag("a"))}</th><th>${esc(tag("b"))}</th><th>Difference</th></tr>` +
+    r.moves.map((m) => `<tr><td>${esc(m.move)}</td><td>${m.a_s.toFixed(1)} s</td>` + (m.b_s === null
+      ? `<td class="off">not reached</td><td></td>`
+      : `<td>${m.b_s.toFixed(1)} s</td>` + (m.fall
+        ? `<td class="slow">came off here</td>`
+        : `<td class="${m.slow ? "slow" : ""}">${m.diff_s >= 0 ? "+" : ""}${m.diff_s.toFixed(1)} s</td>`)) +
+      `</tr>`).join("");
+  $("compare-results").hidden = false;
 }
 
 // ------------------------------------------------------------------ start over
 function restart() {
   clearInterval(pollTimer);
+  if (jobId) fetch(`/api/jobs/${jobId}`, { method: "DELETE", keepalive: true }).catch(() => {});   // let the server free it
+  clearTimeout(refreshTimer); dirty = false; setPending(false);
   $("player").removeAttribute("src");
   $("player").load();
-  job = null; P = null; holds = []; vols = []; jobId = null;
+  resetCompare();
+  job = null; P = null; holds = []; vols = []; offs = []; jobId = null;
   fileInput.value = "";
   drop.hidden = false;
   $("still-row").hidden = false;
@@ -720,6 +932,24 @@ function restart() {
   show("step-upload");
 }
 ["restart-1", "restart-2", "restart-3"].forEach((id) => $(id).addEventListener("click", restart));
+
+// ------------------------------------------------------------------ the library options (saving is opt-out)
+async function libraryInfo() {
+  try {
+    const r = await fetch("/api/library");
+    return r.ok ? await r.json() : null;
+  } catch (_) { return null; }                    // the page works without it
+}
+function routeNames(lib) {
+  $("route-names").innerHTML = lib.routes.map((x) => `<option value="${esc(x.name)}"></option>`).join("");
+}
+(async function libraryOptions() {
+  const lib = await libraryInfo();
+  if (!lib) return;
+  $("record").checked = lib.enabled;
+  $("record-where").textContent = `(a small file, no video, kept in ${lib.path})`;
+  routeNames(lib);
+})();
 
 // delete this video and its results from the computer now (instead of the next time BetaVision starts)
 $("delete").addEventListener("click", async () => {
